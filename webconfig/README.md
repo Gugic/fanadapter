@@ -108,8 +108,13 @@ Failed operations open a dialog immediately, including when the affected mapping
 top of the page. Expand **Diagnostic details** to review the error, firmware and protocol versions,
 browser, active tab, deployment URL and relevant fields from the rejected command. Binding errors
 include the channel, device VID/PID, input index and calibration values.
-Input capture pauses while the error dialog is open. Dismissing it lets an active setup wizard
-start a fresh capture for its current step.
+The setup wizard waits for the adapter to accept each binding before advancing. If the adapter
+rejects a binding, release the control and dismiss the error to retry the same step.
+
+**Save** waits for pending edits. A rejected pulse width, DAC value or gear mode leaves the
+previous confirmed setting in place. Any other accepted edits stay unsaved until you save them.
+If the adapter rejects **Reboot** or a bootloader request, the session and unsaved edits remain
+available. **Flash** shows the rejection before searching for a bootloader or writing firmware.
 
 **Copy details** copies that report; if clipboard access fails, the dialog exposes selectable text.
 Recognized serial-port opening, permission and browser-support failures show connection recovery
@@ -171,10 +176,10 @@ The following contracts and connection rules keep the configurator aligned with 
    _Implementation detail:_ To avoid trigger-heavy React component re-renders on input events arriving up to ~30 Hz, this baseline data accumulates in a React `useRef` rather than state. A device that stays completely silent through this window (a keyboard, or a jitter-free gamepad) is lazily seeded with an at-rest baseline, so the very first Listen recognises it instead of ignoring it until timeout.
 2. **`active`:**  
    Waits for input activity that crosses the noise floor.
-   - Buttons, hats, and keys: Commit immediately when a new button bit, hat direction, or pressed key appears.
+   - Buttons, hats, and keys: Submit a binding immediately when a new button bit, hat direction, or pressed key appears.
    - Axes: Latch and advance to Phase 3 when an axis value deviates from its baseline midpoint by more than `max(noise × 5, 500)`.
 3. **`tracking`:**  
-   Tracks high/low peaks on the latched axis. The configuration commits when the user releases the axis and it returns to within `max(noise × 2, 200)` of the baseline. The axis direction (rising vs falling) is determined by which peak traveled further; descending axes automatically check the `invert: true` configuration flag.
+   Tracks high/low peaks on the latched axis. The app submits the calibration when the user releases the axis and it returns to within `max(noise × 2, 200)` of the baseline. The axis direction (rising vs falling) is determined by which peak traveled further; descending axes automatically check the `invert: true` configuration flag.
 
 ---
 

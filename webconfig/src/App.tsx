@@ -37,7 +37,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { SerialClient, type ProtocolEvent } from '@/lib/serial'
+import { FirmwareCommandError, SerialClient, type ProtocolEvent } from '@/lib/serial'
 import { completeFirmwareUpdate } from '@/lib/firmwareUpdate'
 import {
   DfuseFlasher,
@@ -65,6 +65,7 @@ import {
   type ChannelKey,
   type Config,
   type DeviceSlot,
+  type GearDac,
   type GearKey,
   type InputBinding,
   type LiveSlot,
@@ -219,8 +220,6 @@ interface SlotBaseline {
 }
 
 interface TrackingState {
-  channel: ChannelKey
-  bindingSlot: number // which slot within the channel's bindings array
   deviceSlot: number // which device-pool slot
   axisIdx: number
   vid: number
@@ -242,8 +241,7 @@ interface CaptureState {
   phase: 'baseline' | 'active' | 'tracking'
   baselineEnd: number
   deadline: number
-  // Fired once a binding is actually committed for this capture (not on
-  // timeout or manual cancel). Lets the shifter wizard auto-advance.
+  // Only an acknowledged binding advances the shifter wizard.
   onCommitted?: () => void
 }
 
@@ -274,11 +272,9 @@ export default function App() {
   const firmwareRef = useRef<VersionInfo | null>(null)
   const [devices, setDevices] = useState<DeviceSlot[]>([])
   const [config, setConfig] = useState<Config | null>(null)
-  // Mirror of `config` for non-render code paths (capture/commit handlers).
-  // Reading state inside setTimeout / Promise callbacks via closure would
-  // see stale data — the ref always has the latest.
-  const configRef = useRef<Config | null>(null)
-  configRef.current = config
+  const [pendingWrites, setPendingWrites] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const dacWrites = useRef(new Map<GearKey, Promise<GearDac>>())
   const [outputs, setOutputs] = useState<OutputsEvent | null>(null)
   // Rolling buffer of firmware log lines (non-JSON output from Serial.println).
   // Ring-limited so a busy firmware can't OOM the tab.
@@ -385,17 +381,7 @@ export default function App() {
     }
   }, [client, initSession])
 
-  const handleDisconnect = useCallback(async () => {
-    try {
-      await client.setLiveInputs(false)
-    } catch {
-      /* ignore */
-    }
-    try {
-      await client.setLiveOutputs(false)
-    } catch {
-      /* ignore */
-    }
+  const closeSession = useCallback(async () => {
     await client.disconnect()
     setConnected(false)
     setDevices([])
@@ -407,8 +393,23 @@ export default function App() {
     firmwareRef.current = null
     setVersion(null)
     setCapturing(null)
+    setWizard(null)
     trackingRef.current = null
   }, [client])
+
+  const handleDisconnect = useCallback(async () => {
+    try {
+      await client.setLiveInputs(false)
+    } catch {
+      /* ignore */
+    }
+    try {
+      await client.setLiveOutputs(false)
+    } catch {
+      /* ignore */
+    }
+    await closeSession()
+  }, [client, closeSession])
 
   // Event subscription
   useEffect(() => {
@@ -536,8 +537,8 @@ export default function App() {
     // so a "press but never release" doesn't throw the calibration away.
     const deadlineMs = Math.max(0, capturing.deadline - Date.now())
     const deadlineTimer = setTimeout(() => {
-      commitAxisCapture()
-      setCapturing(null)
+      if (trackingRef.current) commitAxisCapture(capturing)
+      else setCapturing(null)
     }, deadlineMs)
 
     return () => {
@@ -609,9 +610,7 @@ export default function App() {
       const travel = Math.max(t.peakHigh - t.baselineMid, t.baselineMid - t.peakLow)
       const hasPressed = travel > t.triggerThreshold * 1.5
       if (hasPressed && deviation <= returnBand) {
-        commitAxisCapture()
-        capturing.onCommitted?.()
-        setCapturing(null)
+        commitAxisCapture(capturing)
       }
       return
     }
@@ -644,15 +643,13 @@ export default function App() {
       if (newBits !== 0) {
         let bit = 0
         while ((newBits & (1 << bit)) === 0) bit++
-        void applyBinding(capturing.channel, capturing.bindingSlot, {
+        void commitCapture(capturing, {
           ...NONE_BINDING,
           vid: dev.vid,
           pid: dev.pid,
           type: 'button',
           index: bit,
         })
-        capturing.onCommitted?.()
-        setCapturing(null)
         return
       }
 
@@ -665,15 +662,13 @@ export default function App() {
         live.hat >= 0 &&
         live.hat <= 7
       ) {
-        void applyBinding(capturing.channel, capturing.bindingSlot, {
+        void commitCapture(capturing, {
           ...NONE_BINDING,
           vid: dev.vid,
           pid: dev.pid,
           type: 'hat',
           index: live.hat,
         })
-        capturing.onCommitted?.()
-        setCapturing(null)
         return
       }
 
@@ -684,15 +679,13 @@ export default function App() {
         for (const code of live.keys) {
           if (!code) continue
           if (b.keys.has(code)) continue
-          void applyBinding(capturing.channel, capturing.bindingSlot, {
+          void commitCapture(capturing, {
             ...NONE_BINDING,
             vid: dev.vid,
             pid: dev.pid,
             type: 'key',
             index: code,
           })
-          capturing.onCommitted?.()
-          setCapturing(null)
           return
         }
       }
@@ -711,8 +704,6 @@ export default function App() {
         if (deviation <= threshold) continue
 
         trackingRef.current = {
-          channel: capturing.channel,
-          bindingSlot: capturing.bindingSlot,
           deviceSlot: slot,
           axisIdx: i,
           vid: dev.vid,
@@ -736,22 +727,31 @@ export default function App() {
   // step. Starting a capture flips `capturing` non-null, so this won't
   // double-fire mid-capture.
   useEffect(() => {
-    if (!wizard || error) return
+    if (!wizard || error || pendingWrites > 0) return
     if (wizard.index >= wizard.steps.length) return // finished — awaiting close
     if (capturing) return
     const step = wizard.steps[wizard.index]
     if (!step) return
     beginCapture(step.channel, 0, () => {
-      setWizard((w) => (w ? { ...w, index: w.index + 1 } : w))
+      // A late reply must not advance a different wizard after Cancel.
+      setWizard((w) => (w === wizard ? { ...w, index: w.index + 1 } : w))
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wizard, capturing, error])
+  }, [wizard, capturing, error, pendingWrites])
+
+  async function commitCapture(capture: CaptureState, binding: InputBinding) {
+    // Stop processing live events and the deadline while the adapter decides.
+    setCapturing(null)
+    if (await applyBinding(capture.channel, capture.bindingSlot, binding)) {
+      capture.onCommitted?.()
+    }
+  }
 
   // ------------------ Tracking commit ------------------
   // Build the binding from the data accumulated in trackingRef and push it.
   // Idempotent: clears trackingRef so a follow-up call is a no-op.
 
-  function commitAxisCapture() {
+  function commitAxisCapture(capture: CaptureState) {
     const t = trackingRef.current
     if (!t) return
     trackingRef.current = null
@@ -779,7 +779,7 @@ export default function App() {
     // 3× the scaled noise gives a comfortable dead-zone above the idle
     // jitter band without eating real motion.
     const deadzoneLow = Math.min(scaledNoise * 3, 5000)
-    void applyBinding(t.channel, t.bindingSlot, {
+    void commitCapture(capture, {
       ...NONE_BINDING,
       vid: t.vid,
       pid: t.pid,
@@ -807,25 +807,27 @@ export default function App() {
     })
   }
 
-  function setConfigGearDac(gear: GearKey, x: number, y: number) {
-    setConfig((prev) => {
-      if (!prev) return prev
-      return { ...prev, gearOut: { ...prev.gearOut, [gear]: { x, y } } }
-    })
-  }
-
-  function setConfigPulseMs(v: number) {
-    setConfig((prev) => (prev ? { ...prev, pulseMs: v } : prev))
-  }
-
-  async function applyBinding(channel: ChannelKey, slot: number, b: InputBinding) {
+  // Config and the unsaved marker reflect acknowledged RAM writes only. Multiple
+  // writes can be in flight, so a single boolean could re-enable Save too early.
+  async function writeConfig(write: () => Promise<void>): Promise<boolean> {
+    setPendingWrites((count) => count + 1)
     try {
-      await client.setBinding(channel, slot, b as unknown as Record<string, unknown>)
-      setConfigBinding(channel, slot, b)
+      await write()
       setDirty(true)
+      return true
     } catch (e) {
       reportError(e)
+      return false
+    } finally {
+      setPendingWrites((count) => count - 1)
     }
+  }
+
+  function applyBinding(channel: ChannelKey, slot: number, b: InputBinding) {
+    return writeConfig(async () => {
+      await client.setBinding(channel, slot, b as unknown as Record<string, unknown>)
+      setConfigBinding(channel, slot, b)
+    })
   }
 
   async function unbind(channel: ChannelKey, slot: number) {
@@ -844,37 +846,43 @@ export default function App() {
     await applyBinding(channel, slot, next)
   }
 
-  async function pushGearDac(gear: GearKey, x: number, y: number) {
-    setConfigGearDac(gear, x, y)
-    setDirty(true)
-    try {
-      await client.setGearDac(gear, x, y)
-    } catch (e) {
-      reportError(e)
-    }
+  async function pushGearDac(gear: GearKey, axis: keyof GearDac, value: number) {
+    if (!config) return
+    // A DAC write always sends both axes. A fast edit to Y must use the
+    // result of the preceding X write, even if the user already changed tabs.
+    const writes = dacWrites.current
+    const previous = writes.get(gear) ?? Promise.resolve(config.gearOut[gear])
+    const update = previous.then(async (confirmed) => {
+      if (confirmed[axis] === value) return confirmed
+      const next = { ...confirmed, [axis]: value }
+      const accepted = await writeConfig(async () => {
+        await client.setGearDac(gear, next.x, next.y)
+        setConfig((prev) => (prev ? { ...prev, gearOut: { ...prev.gearOut, [gear]: next } } : prev))
+      })
+      return accepted ? next : confirmed
+    })
+    writes.set(gear, update)
+    await update
+    if (writes.get(gear) === update) writes.delete(gear)
   }
 
   async function pushPulseMs(v: number) {
-    setConfigPulseMs(v)
-    setDirty(true)
-    try {
+    if (pendingWrites === 0 && config?.pulseMs === v) return
+    await writeConfig(async () => {
       await client.setPulseMs(v)
-    } catch (e) {
-      reportError(e)
-    }
+      setConfig((prev) => (prev ? { ...prev, pulseMs: v } : prev))
+    })
   }
 
   async function pushGearMode(mode: 'hold' | 'latch') {
-    setConfig((prev) => (prev ? { ...prev, gearMode: mode } : prev))
-    setDirty(true)
-    try {
+    await writeConfig(async () => {
       await client.setGearMode(mode)
-    } catch (e) {
-      reportError(e)
-    }
+      setConfig((prev) => (prev ? { ...prev, gearMode: mode } : prev))
+    })
   }
 
   function beginCapture(channel: ChannelKey, bindingSlot: number, onCommitted?: () => void) {
+    if (pendingWrites > 0 || error) return
     // Seed the baseline from the current live snapshot so a fast first
     // sample is still useful even before phase 1's window has elapsed.
     const baseline = new Map<number, SlotBaseline>()
@@ -928,7 +936,11 @@ export default function App() {
     setWizard(null)
   }
 
+  const canSave = dirty && !saving && pendingWrites === 0
+
   async function handleSave() {
+    if (!canSave) return
+    setSaving(true)
     try {
       setStatus('Saving…')
       await client.saveConfig()
@@ -938,78 +950,48 @@ export default function App() {
     } catch (e) {
       reportError(e)
       setStatus('')
+    } finally {
+      setSaving(false)
     }
   }
 
   async function handleReset() {
-    try {
+    await writeConfig(async () => {
       await client.resetConfig()
-      const cfg = await client.getConfig()
-      setConfig(cfg)
-      setDirty(true)
-    } catch (e) {
-      reportError(e)
-    }
+      setConfig(await client.getConfig())
+    })
   }
 
-  // Soft-reset the adapter. The firmware drops USB immediately after acking,
-  // so we tear our side down too — the user reconnects when ready.
+  // A successful reset can take USB down before its reply reaches the browser.
+  // An explicit rejection means the current session and edits are still valid.
   async function handleReboot() {
+    setStatus('Rebooting adapter…')
     try {
-      setStatus('Rebooting adapter…')
       await client.reboot()
-    } catch {
-      // The firmware vanishes mid-response; a timeout or disconnect here
-      // is the expected happy path. Swallow it.
+    } catch (e) {
+      if (e instanceof FirmwareCommandError) {
+        setStatus('')
+        reportError(e)
+        return
+      }
     }
-    try {
-      await client.disconnect()
-    } catch {
-      /* ignore */
-    }
-    setConnected(false)
-    setDevices([])
-    setConfig(null)
-    setLiveSlots(new Map())
-    setAxisMax(new Map())
-    setOutputs(null)
-    setDirty(false)
-    firmwareRef.current = null
-    setVersion(null)
-    setCapturing(null)
-    trackingRef.current = null
+    await closeSession()
     setStatus('Adapter rebooted — click Connect when it re-enumerates')
     setTimeout(() => setStatus(''), 4000)
   }
 
-  // Reboot into the ROM bootloader for a firmware flash (STM32 only). Same teardown as
-  // handleReboot — the CDC port is gone the moment the firmware acks — but the flash dialog stays
-  // open: its next step talks WebUSB to the DFU device that replaces the port.
   const [flashOpen, setFlashOpen] = useState(false)
   async function handleEnterBootloader() {
+    setStatus('Rebooting to bootloader…')
     try {
-      setStatus('Rebooting to bootloader…')
       await client.dfu()
-    } catch {
-      // The firmware vanishes mid-response; a timeout here is the happy path.
+    } catch (e) {
+      // Abort the flash dialog's update before it starts USB discovery.
+      if (e instanceof FirmwareCommandError) throw e
+    } finally {
+      setStatus('')
     }
-    try {
-      await client.disconnect()
-    } catch {
-      /* ignore */
-    }
-    setConnected(false)
-    setDevices([])
-    setConfig(null)
-    setLiveSlots(new Map())
-    setAxisMax(new Map())
-    setOutputs(null)
-    setDirty(false)
-    firmwareRef.current = null
-    setVersion(null)
-    setCapturing(null)
-    trackingRef.current = null
-    setStatus('')
+    await closeSession()
   }
 
   // ------------------ Render ------------------
@@ -1020,6 +1002,7 @@ export default function App() {
         connected={connected}
         version={version}
         dirty={dirty}
+        canSave={canSave}
         status={status}
         onConnect={handleConnect}
         onDisconnect={handleDisconnect}
@@ -1061,6 +1044,7 @@ export default function App() {
             {wizard && (
               <ShifterWizard
                 wizard={wizard}
+                pending={pendingWrites > 0}
                 capturing={capturing}
                 config={config}
                 devices={devices}
@@ -1091,6 +1075,7 @@ export default function App() {
                   liveSlots={liveSlots}
                   axisMax={axisMax}
                   capturing={capturing}
+                  pending={pendingWrites > 0}
                   onCapture={beginCapture}
                   onUnbind={unbind}
                   onUpdateField={updateBindingField}
@@ -1141,6 +1126,7 @@ function Header({
   connected,
   version,
   dirty,
+  canSave,
   status,
   supported,
   onConnect,
@@ -1153,6 +1139,7 @@ function Header({
   connected: boolean
   version: VersionInfo | null
   dirty: boolean
+  canSave: boolean
   status: string
   supported: boolean
   onConnect: () => void
@@ -1205,7 +1192,7 @@ function Header({
                 <RotateCcw className="h-4 w-4" />
                 Reset
               </Button>
-              <Button size="sm" onClick={onSave} disabled={!dirty}>
+              <Button size="sm" onClick={onSave} disabled={!canSave}>
                 <Save className="h-4 w-4" />
                 Save {dirty && <span className="ml-1 text-xs opacity-70">*</span>}
               </Button>
@@ -1462,6 +1449,9 @@ function FirmwareDialog({
   }
 
   function describeFlashError(e: unknown): string {
+    if (e instanceof FirmwareCommandError) {
+      return `The adapter rejected the bootloader request (${e.code}). No firmware was written. Your session is still open.`
+    }
     const msg = e instanceof Error ? e.message : String(e)
     if (/NotFoundError|No device selected/i.test(msg)) {
       return (
@@ -1900,6 +1890,7 @@ function MappingsView({
   liveSlots,
   axisMax,
   capturing,
+  pending,
   onCapture,
   onUnbind,
   onUpdateField,
@@ -1911,6 +1902,7 @@ function MappingsView({
   liveSlots: Map<number, LiveSlot>
   axisMax: Map<string, number>
   capturing: CaptureState | null
+  pending: boolean
   onCapture: (c: ChannelKey, slot: number) => void
   onUnbind: (c: ChannelKey, slot: number) => void
   onUpdateField: <K extends keyof InputBinding>(
@@ -1976,6 +1968,7 @@ function MappingsView({
                   <Button
                     size="sm"
                     variant="outline"
+                    disabled={pending}
                     onClick={() =>
                       onStartWizard(
                         g.title,
@@ -2009,6 +2002,7 @@ function MappingsView({
                   liveSlots={liveSlots}
                   axisMax={axisMax}
                   capturing={capturing}
+                  pending={pending}
                   onCapture={(slot) => onCapture(key, slot)}
                   onUnbind={(slot) => onUnbind(key, slot)}
                   onUpdateField={(slot, k, v) => onUpdateField(key, slot, k, v)}
@@ -2028,6 +2022,7 @@ function MappingsView({
 // early keeps whatever was already mapped.
 function ShifterWizard({
   wizard,
+  pending,
   capturing,
   config,
   devices,
@@ -2036,6 +2031,7 @@ function ShifterWizard({
   onClose,
 }: {
   wizard: WizardState
+  pending: boolean
   capturing: CaptureState | null
   config: Config
   devices: DeviceSlot[]
@@ -2108,21 +2104,23 @@ function ShifterWizard({
             </div>
             <div className="mt-1 text-lg font-semibold">{current.label}</div>
             <div className="mt-1 text-sm text-muted-foreground">
-              {phase === 'baseline'
-                ? 'Get ready — hold still…'
-                : 'Engage this position now and hold it.'}
+              {pending
+                ? 'Waiting for the adapter…'
+                : phase === 'baseline'
+                  ? 'Get ready — hold still…'
+                  : 'Engage this position now and hold it.'}
             </div>
           </div>
         )}
 
         <DialogFooter className="sm:justify-between">
-          <Button variant="ghost" size="sm" onClick={onBack} disabled={index === 0}>
+          <Button variant="ghost" size="sm" onClick={onBack} disabled={pending || index === 0}>
             <ChevronLeft className="h-4 w-4" />
             Back
           </Button>
           <div className="flex gap-2">
             {!done && (
-              <Button variant="outline" size="sm" onClick={onSkip}>
+              <Button variant="outline" size="sm" onClick={onSkip} disabled={pending}>
                 <SkipForward className="h-4 w-4" />
                 Skip
               </Button>
@@ -2178,6 +2176,7 @@ function ChannelEditor({
   liveSlots,
   axisMax,
   capturing,
+  pending,
   onCapture,
   onUnbind,
   onUpdateField,
@@ -2188,6 +2187,7 @@ function ChannelEditor({
   liveSlots: Map<number, LiveSlot>
   axisMax: Map<string, number>
   capturing: CaptureState | null
+  pending: boolean
   onCapture: (slot: number) => void
   onUnbind: (slot: number) => void
   onUpdateField: <K extends keyof InputBinding>(
@@ -2237,6 +2237,7 @@ function ChannelEditor({
           axisMax={axisMax}
           isAxisChannel={isAxisChannel}
           capturingThis={capturing?.channel === channel && capturing.bindingSlot === slot}
+          pending={pending}
           showRemove={populated.length > 1 || (bindings[slot]?.type ?? 'none') !== 'none'}
           onCapture={() => onCapture(slot)}
           onUnbind={() => onUnbind(slot)}
@@ -2249,6 +2250,7 @@ function ChannelEditor({
           size="sm"
           variant="ghost"
           className="text-xs text-muted-foreground"
+          disabled={pending}
           onClick={() => onCapture(emptySlot)}
         >
           <Mic className="h-3.5 w-3.5" />
@@ -2266,6 +2268,7 @@ function BindingSlotRow({
   axisMax,
   isAxisChannel,
   capturingThis,
+  pending,
   showRemove,
   onCapture,
   onUnbind,
@@ -2279,6 +2282,7 @@ function BindingSlotRow({
   axisMax: Map<string, number>
   isAxisChannel: boolean
   capturingThis: boolean
+  pending: boolean
   showRemove: boolean
   onCapture: () => void
   onUnbind: () => void
@@ -2295,7 +2299,7 @@ function BindingSlotRow({
             size="sm"
             variant={capturingThis ? 'default' : 'outline'}
             onClick={onCapture}
-            disabled={capturingThis}
+            disabled={capturingThis || pending}
           >
             <Mic className="h-3.5 w-3.5" />
             {capturingThis ? 'Listening…' : binding.type === 'none' ? 'Listen' : 'Remap'}
@@ -2570,28 +2574,38 @@ function NumberField({
   )
 }
 
-function PulseMsField({
+// Only unsubmitted text lives in the field. After blur the confirmed prop
+// is authoritative. A late reply cannot clear text typed since that blur.
+function OutputNumberInput({
   value,
+  min,
+  max,
   onCommit,
+  ...props
 }: {
+  id?: string
+  className?: string
   value: number
-  onCommit: (v: number) => void | Promise<void>
+  min: number
+  max: number
+  onCommit: (value: number) => void
 }) {
-  const [local, setLocal] = useDraft(value, () => String(value))
+  const [draft, setDraft] = useState<string | null>(null)
   return (
     <Input
-      id="pulse-ms"
+      {...props}
       type="number"
-      min={10}
-      max={500}
-      value={local}
-      onChange={(e) => setLocal(e.currentTarget.value)}
-      onBlur={() => {
-        const n = Math.max(10, Math.min(500, Number(local) | 0))
-        setLocal(String(n))
-        if (n !== value) void onCommit(n)
+      min={min}
+      max={max}
+      value={draft ?? String(value)}
+      onChange={(e) => setDraft(e.currentTarget.value)}
+      onBlur={(event) => {
+        // An error dialog taking focus is not a request to submit a newer edit.
+        if (draft === null || event.relatedTarget?.closest('[role="dialog"]')) return
+        const next = Math.max(min, Math.min(max, Number(draft) | 0))
+        setDraft(null)
+        onCommit(next)
       }}
-      className="w-32"
     />
   )
 }
@@ -2777,7 +2791,7 @@ function OutputsView({
 }: {
   config: Config
   outputs: OutputsEvent | null
-  onPushGearDac: (g: GearKey, x: number, y: number) => void | Promise<void>
+  onPushGearDac: (g: GearKey, axis: keyof GearDac, value: number) => void | Promise<void>
   onPushPulseMs: (v: number) => void | Promise<void>
   onTestGear: (g: GearKey) => void
   onTestPulse: (d: 'up' | 'down') => void
@@ -2937,7 +2951,7 @@ function OutputsView({
                 key={g}
                 gear={g}
                 dac={config.gearOut[g]}
-                onUpdate={(x, y) => onPushGearDac(g, x, y)}
+                onUpdate={(axis, value) => onPushGearDac(g, axis, value)}
                 onTest={() => onTestGear(g)}
               />
             ))}
@@ -2954,7 +2968,14 @@ function OutputsView({
             <Label className="block text-xs leading-6 text-muted-foreground">
               Pulse width (ms)
             </Label>
-            <PulseMsField value={config.pulseMs} onCommit={onPushPulseMs} />
+            <OutputNumberInput
+              id="pulse-ms"
+              className="w-32"
+              min={10}
+              max={500}
+              value={config.pulseMs}
+              onCommit={onPushPulseMs}
+            />
           </div>
           <Button variant="outline" onClick={() => onTestPulse('up')}>
             <Play className="h-4 w-4" /> Test up
@@ -3028,38 +3049,14 @@ function GearDacRow({
 }: {
   gear: GearKey
   dac: { x: number; y: number }
-  onUpdate: (x: number, y: number) => void | Promise<void>
+  onUpdate: (axis: keyof GearDac, value: number) => void
   onTest: () => void
 }) {
-  const [x, setX] = useDraft(dac.x, () => String(dac.x))
-  const [y, setY] = useDraft(dac.y, () => String(dac.y))
   return (
     <>
       <div className="font-mono">{gear.replace('gear_', '')}</div>
-      <Input
-        type="number"
-        value={x}
-        min={0}
-        max={4095}
-        onChange={(e) => setX(e.currentTarget.value)}
-        onBlur={() => {
-          const v = Math.max(0, Math.min(4095, Number(x) | 0))
-          setX(String(v))
-          if (v !== dac.x) void onUpdate(v, dac.y)
-        }}
-      />
-      <Input
-        type="number"
-        value={y}
-        min={0}
-        max={4095}
-        onChange={(e) => setY(e.currentTarget.value)}
-        onBlur={() => {
-          const v = Math.max(0, Math.min(4095, Number(y) | 0))
-          setY(String(v))
-          if (v !== dac.y) void onUpdate(dac.x, v)
-        }}
-      />
+      <OutputNumberInput value={dac.x} min={0} max={4095} onCommit={(v) => onUpdate('x', v)} />
+      <OutputNumberInput value={dac.y} min={0} max={4095} onCommit={(v) => onUpdate('y', v)} />
       <Button variant="outline" size="sm" onClick={onTest}>
         <Play className="h-3.5 w-3.5" />
       </Button>

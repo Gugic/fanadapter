@@ -38,6 +38,45 @@ async function expectCommand(page, command) {
     .toContainEqual(command)
 }
 
+const badJson = { err: 'bad_json' }
+
+// Omit the message to hold the reply until the test calls releaseReply().
+async function replyToNext(page, cmd, message) {
+  await page.evaluate(
+    (next) => {
+      window.adapterFixture.nextReply = next
+    },
+    { cmd, message },
+  )
+}
+
+async function releaseReply(page, message) {
+  await page.evaluate((response) => window.adapterFixture.reply(response), message)
+}
+
+async function commandsFor(page, cmd) {
+  return page.evaluate((cmd) => window.adapterFixture.commands.filter((c) => c.cmd === cmd), cmd)
+}
+
+async function dismissRejection(page, cmd) {
+  const dialog = page.getByRole('dialog', { name: /rejected/ })
+  await expect(dialog).toBeVisible()
+  await dialog.getByText('Diagnostic details').click()
+  const details = JSON.parse(await dialog.getByLabel('Error report details').inputValue())
+  expect(details).toMatchObject({ error: { code: 'bad_json' }, rejectedCommand: { cmd } })
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  await expect(dialog).not.toBeVisible()
+}
+
+async function connectWithUnsavedPulse(page) {
+  await connect(page)
+  await page.getByRole('tab', { name: 'Outputs', exact: true }).click()
+  const pulse = page.locator('#pulse-ms')
+  await pulse.fill('75')
+  await pulse.blur()
+  await expect(page.getByRole('button', { name: /^Save/ })).toBeEnabled()
+}
+
 test('production assets, theme and firmware dialog work under the Pages base path', async ({
   page,
 }) => {
@@ -185,6 +224,169 @@ test('Radix switch and range slider commit mapping values through serial', async
       channel: 'throttle',
       binding: { deadzoneLow: 64, deadzoneHigh: 65472, invert: true },
     })
+})
+
+test('rejected reboot preserves the serial session and unsaved edits', async ({ page }) => {
+  await connectWithUnsavedPulse(page)
+  await replyToNext(page, 'reboot', badJson)
+  await page.getByRole('button', { name: 'Reboot' }).click()
+  await dismissRejection(page, 'reboot')
+  await expect(page.getByRole('banner')).not.toContainText(/Adapter rebooted|Rebooting/)
+  await expect(page.locator('#pulse-ms')).toHaveValue('75')
+  await page.getByRole('button', { name: /^Save/ }).click()
+  await expectCommand(page, { cmd: 'save_config' })
+})
+
+test('rejected dfu stops in the firmware dialog before USB discovery', async ({ page }) => {
+  await connectWithUnsavedPulse(page)
+  await replyToNext(page, 'dfu', badJson)
+  await page.getByRole('button', { name: 'Flash', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Firmware update' })
+  await dialog.getByText('Flash a local .bin instead').click()
+  await dialog.locator('input[type=file]').setInputFiles({
+    name: 'test.bin',
+    mimeType: 'application/octet-stream',
+    // Only a plausible Cortex-M stack pointer and reset vector.
+    buffer: Buffer.from([0, 0, 1, 0x24, 1, 1, 0, 8]),
+  })
+  await dialog.getByRole('button', { name: 'Flash test.bin' }).click()
+  await expectCommand(page, { cmd: 'dfu' })
+  await expect(dialog.getByRole('alert')).toContainText('bad_json')
+  expect(await page.evaluate(() => window.adapterFixture.usbLookups)).toBe(0)
+  await page.keyboard.press('Escape')
+  await expect(page.locator('#pulse-ms')).toHaveValue('75')
+  await expect(page.getByRole('button', { name: /^Save/ })).toBeEnabled()
+})
+
+test('Save waits for a pulse edit and rejection restores the confirmed value', async ({ page }) => {
+  await connect(page)
+  // The wizard step list depends on confirmed gear mode. Leave that change
+  // dirty so Save will be available after the subsequent pulse rejection.
+  await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
+  await replyToNext(page, 'set_gear_mode')
+  await page.getByRole('button', { name: 'latch' }).click()
+  await expectCommand(page, { cmd: 'set_gear_mode', value: 'latch' })
+  await expect(page.getByRole('button', { name: 'Setup wizard' }).first()).toBeDisabled()
+  await releaseReply(page, { ok: true })
+  await expect(page.getByText('Neutral', { exact: true })).toBeVisible()
+  const save = page.getByRole('button', { name: /^Save/ })
+  await expect(save).toBeEnabled()
+  await page.getByRole('tab', { name: 'Outputs', exact: true }).click()
+  const pulse = page.locator('#pulse-ms')
+  await replyToNext(page, 'set_pulse_ms')
+  await pulse.fill('75')
+  await pulse.blur()
+  await expectCommand(page, { cmd: 'set_pulse_ms', value: 75 })
+  await expect(save).toBeDisabled()
+  await releaseReply(page, badJson)
+  await dismissRejection(page, 'set_pulse_ms')
+  await expect(pulse).toHaveValue('50')
+  await save.click()
+  await expectCommand(page, { cmd: 'save_config' })
+  await expect(save).toBeDisabled()
+  await expect(pulse).toHaveValue('50')
+})
+
+test('a late pulse rejection preserves a newer draft', async ({ page }) => {
+  await connect(page)
+  await page.getByRole('tab', { name: 'Outputs', exact: true }).click()
+  const pulse = page.locator('#pulse-ms')
+  await replyToNext(page, 'set_pulse_ms')
+  await pulse.fill('75')
+  await pulse.blur()
+  await expectCommand(page, { cmd: 'set_pulse_ms', value: 75 })
+  await pulse.fill('90')
+  await releaseReply(page, badJson)
+  await dismissRejection(page, 'set_pulse_ms')
+  await expect(pulse).toHaveValue('90')
+  // The error dialog taking focus must not submit the newer draft on the user's behalf.
+  expect(await commandsFor(page, 'set_pulse_ms')).toEqual([{ cmd: 'set_pulse_ms', value: 75 }])
+  await pulse.focus()
+  await pulse.blur()
+  await expectCommand(page, { cmd: 'set_pulse_ms', value: 90 })
+  await expect(page.getByRole('button', { name: /^Save/ })).toBeEnabled()
+})
+
+test('rejected DAC and gear mode edits leave the confirmed settings clean', async ({ page }) => {
+  await connect(page)
+  const save = page.getByRole('button', { name: /^Save/ })
+  await page.getByRole('tab', { name: 'Outputs', exact: true }).click()
+  const reverseX = page.locator('input[max="4095"]').first()
+  await replyToNext(page, 'set_gear_dac', badJson)
+  await reverseX.fill('2300')
+  await reverseX.blur()
+  await expectCommand(page, { cmd: 'set_gear_dac', channel: 'gear_R', x: 2300, y: 2048 })
+  await dismissRejection(page, 'set_gear_dac')
+  await expect(reverseX).toHaveValue('2048')
+  await reverseX.fill('2200')
+  await reverseX.fill('2048')
+  await reverseX.blur()
+  await expect(save).toBeDisabled()
+  expect(await commandsFor(page, 'set_gear_dac')).toHaveLength(1)
+
+  await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
+  await replyToNext(page, 'set_gear_mode', badJson)
+  await page.getByRole('button', { name: 'latch' }).click()
+  await dismissRejection(page, 'set_gear_mode')
+  const neutral = page.getByText('Neutral', { exact: true })
+  await expect(neutral).not.toBeVisible()
+  await expect(save).toBeDisabled()
+  await page.getByRole('button', { name: 'latch' }).click()
+  await expect(neutral).toBeVisible()
+  await expect(save).toBeEnabled()
+})
+
+test('overlapping DAC edits keep the acknowledged X when committing Y', async ({ page }) => {
+  await connect(page)
+  await page.getByRole('tab', { name: 'Outputs', exact: true }).click()
+  const dac = page.locator('input[max="4095"]')
+  const reverseX = dac.nth(0)
+  const reverseY = dac.nth(1)
+  await replyToNext(page, 'set_gear_dac')
+  await reverseX.fill('2300')
+  await reverseY.focus()
+  const first = { cmd: 'set_gear_dac', channel: 'gear_R', x: 2300, y: 2048 }
+  await expectCommand(page, first)
+  await reverseY.fill('2400')
+  await reverseY.blur()
+  await releaseReply(page, { ok: true })
+  await expect.poll(() => commandsFor(page, 'set_gear_dac')).toEqual([first, { ...first, y: 2400 }])
+  await expect(page.getByRole('button', { name: /^Save/ })).toBeEnabled()
+  await expect(reverseX).toHaveValue('2300')
+  await expect(reverseY).toHaveValue('2400')
+})
+
+test('shifter wizard retries Reverse after rejection and advances only on success', async ({
+  page,
+}) => {
+  await connect(page)
+  await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
+  await replyToNext(page, 'set_binding')
+  await page.getByRole('button', { name: 'Setup wizard' }).first().click()
+  const wizard = page.getByRole('dialog', { name: /H-Pattern Shifter/ })
+  const ready = wizard.getByText('Engage this position now and hold it.')
+  const setButtons = (buttons) =>
+    page.evaluate((buttons) => {
+      window.adapterFixture.emit({ event: 'live', slot: 0, buttons, axes: [0] })
+    }, buttons)
+  await expect(ready).toBeVisible()
+  await setButtons(1)
+  const reverse = { cmd: 'set_binding', channel: 'gear_R', slot: 0 }
+  await expectCommand(page, expect.objectContaining(reverse))
+  await expect(wizard.getByText('Waiting for the adapter…')).toBeVisible()
+  await expect(wizard.getByRole('button', { name: 'Skip' })).toBeDisabled()
+  await expect(wizard.getByText('Step 1 of 8')).toBeVisible()
+  await setButtons(0)
+  await releaseReply(page, badJson)
+  await dismissRejection(page, 'set_binding')
+  await expect(wizard.getByText('Step 1 of 8')).toBeVisible()
+  await expect(ready).toBeVisible()
+  await replyToNext(page, 'set_binding')
+  await setButtons(1)
+  await expect.poll(() => commandsFor(page, 'set_binding')).toMatchObject([reverse, reverse])
+  await expect(wizard.getByText('Step 1 of 8')).toBeVisible()
+  await releaseReply(page, { ok: true })
+  await expect(wizard.getByText('Step 2 of 8')).toBeVisible()
 })
 
 test('unsupported browsers keep connection disabled', async ({ page }) => {
