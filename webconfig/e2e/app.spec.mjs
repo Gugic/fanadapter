@@ -98,6 +98,43 @@ test('serial session, keyboard tabs, blur commits, save and disconnect still wor
   await expect(page.getByText('Disconnected', { exact: true })).toBeVisible()
 })
 
+test('the Live outputs panel stays pinned only when controls fit', async ({ page }) => {
+  await connect(page)
+  await page.getByRole('tab', { name: 'Outputs', exact: true }).click()
+  const live = page.getByRole('region', { name: 'Live outputs' })
+  const pulse = page.locator('#pulse-ms')
+
+  await page.setViewportSize({ width: 400, height: 240 })
+  await expect(live).toHaveCSS('position', 'static')
+  await pulse.evaluate((input) => input.scrollIntoView({ block: 'start' }))
+  await expect(live).not.toBeInViewport()
+  await expect(pulse).toBeInViewport({ ratio: 1 })
+  await pulse.click()
+  await expect(pulse).toBeFocused()
+
+  // At the same width, neither the card nor the header changes size.
+  await page.setViewportSize({ width: 400, height: 480 })
+  await expect(live).toBeInViewport({ ratio: 1 })
+  await page.setViewportSize({ width: 640, height: 360 })
+  await expect(live).toHaveCSS('position', 'sticky')
+  await pulse.evaluate((input) => input.scrollIntoView({ block: 'start' }))
+  await expect(live).toBeInViewport({ ratio: 1 })
+  await pulse.click({ trial: true })
+
+  // Simulate wrapped status text or a taller panel without resizing the window.
+  for (const section of [page.getByRole('banner'), live]) {
+    await section.evaluate((element) => (element.style.minHeight = '16rem'))
+    await expect(live).not.toBeInViewport()
+    await section.evaluate((element) => (element.style.minHeight = ''))
+    await expect(live).toBeInViewport({ ratio: 1 })
+  }
+  expect(
+    await page.evaluate(() =>
+      window.adapterFixture.commands.filter((c) => c.cmd === 'live_outputs'),
+    ),
+  ).toEqual([{ cmd: 'live_outputs', on: true }])
+})
+
 test('Radix switch and range slider commit mapping values through serial', async ({ page }) => {
   await connect(page)
   await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
