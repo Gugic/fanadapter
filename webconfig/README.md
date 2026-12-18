@@ -66,7 +66,7 @@ make -C webconfig dev COMPOSE_PROJECT_NAME=fanadapter-experiment DEV_PORT=15173
 
 ### Native Node workflow and browser checks
 
-Use **Node 26.12.0**, pinned in `.node-version`, and its bundled **npm 11.20.0**. Execute these
+Use **Node 26.15.1**, pinned in `.node-version`, and its bundled **npm 11.21.3**. Execute these
 commands from `webconfig/`:
 
 ```sh
