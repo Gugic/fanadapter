@@ -2778,20 +2778,27 @@ function OutputsView({
     const live = liveRef.current
     const header = document.querySelector('[data-app-header]')
     if (!view || !live || !header) return
-    // CSS handles scrolling. Only size changes need measurement, including zoom
-    // and wrapping header status text; telemetry updates do not create new observers.
+    // Reserve 6rem for a label, its control and scroll margins. A height-only
+    // window resize can change the fit without resizing either observed element.
     const updateSizes = () => {
-      view.style.setProperty(
-        '--outputs-header-height',
-        `${header.getBoundingClientRect().height}px`,
-      )
-      view.style.setProperty('--live-outputs-height', `${live.getBoundingClientRect().height}px`)
+      const root = document.documentElement
+      const headerHeight = header.getBoundingClientRect().height
+      const liveHeight = live.getBoundingClientRect().height
+      const controlSpace = 6 * parseFloat(getComputedStyle(root).fontSize)
+      const sticky = root.clientHeight >= headerHeight + liveHeight + controlSpace
+      live.toggleAttribute('data-sticky', sticky)
+      view.style.setProperty('--outputs-header-height', `${headerHeight}px`)
+      view.style.setProperty('--live-outputs-height', `${sticky ? liveHeight : 0}px`)
     }
     updateSizes()
     const observer = new ResizeObserver(updateSizes)
     observer.observe(header, { box: 'border-box' })
     observer.observe(live, { box: 'border-box' })
-    return () => observer.disconnect()
+    window.addEventListener('resize', updateSizes)
+    return () => {
+      window.removeEventListener('resize', updateSizes)
+      observer.disconnect()
+    }
   }, [])
 
   return (

@@ -23,6 +23,15 @@ without compiling firmware. Plugin changes trigger neither Pages nor firmware bu
 
 ---
 
+## Live outputs
+
+In **Outputs**, the **Live outputs** panel stays below the app header as you scroll to
+Sequential and Test axes. If the window is too short to leave room for controls, the panel
+scrolls with the page. Resizing the window restores the pinned panel when it fits again.
+Scrolling and resizing keep the same telemetry stream and send no commands to the adapter.
+
+---
+
 ## Local Development & Commands
 
 ### Docker workflow
@@ -92,10 +101,6 @@ When running `npm run dev`, Vite will serve the application at `http://localhost
 Connect and saved-grant reconnection accept only USB identity `1209:FA00`.
 Firmware 0.6.1+ advertises **Fanadapter vX.Y.Z**, using its actual version.
 Older native firmware works too; unrelated COM devices and USB-UART bridges are hidden.
-
-In **Outputs**, the compact **Live outputs** panel stays below the app header as you scroll to
-the lower controls, including Sequential and Test axes. It displays the same firmware telemetry
-throughout; scrolling does not send commands to the adapter.
 
 ### Custom Subfolder Deployment
 
