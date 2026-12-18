@@ -226,6 +226,23 @@ test('Radix switch and range slider commit mapping values through serial', async
     })
 })
 
+test('rejected calibration fields show the last confirmed binding', async ({ page }) => {
+  await connect(page)
+  await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
+  const rawMin = page.getByRole('spinbutton').first()
+  const low = page.getByRole('slider').first()
+  await replyToNext(page, 'set_binding', badJson)
+  await rawMin.fill('30')
+  await rawMin.blur()
+  await dismissRejection(page, 'set_binding')
+  await replyToNext(page, 'set_binding', badJson)
+  await low.press('ArrowRight')
+  await dismissRejection(page, 'set_binding')
+  await expect(page.getByRole('button', { name: /^Save/ })).toBeDisabled()
+  await expect.soft(rawMin).toHaveValue('0')
+  await expect.soft(low).toHaveAttribute('aria-valuenow', '0')
+})
+
 test('rejected reboot preserves the serial session and unsaved edits', async ({ page }) => {
   await connectWithUnsavedPulse(page)
   await replyToNext(page, 'reboot', badJson)

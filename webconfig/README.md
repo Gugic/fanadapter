@@ -111,8 +111,9 @@ include the channel, device VID/PID, input index and calibration values.
 The setup wizard waits for the adapter to accept each binding before advancing. If the adapter
 rejects a binding, release the control and dismiss the error to retry the same step.
 
-**Save** waits for pending edits. A rejected pulse width, DAC value or gear mode leaves the
-previous confirmed setting in place. Any other accepted edits stay unsaved until you save them.
+**Save** stays disabled while edits are pending. If the adapter rejects a pulse width, DAC value,
+gear mode or axis calibration, the control returns to its confirmed value. Other accepted edits
+stay unsaved until you save them.
 If the adapter rejects **Reboot** or a bootloader request, the session and unsaved edits remain
 available. **Flash** shows the rejection before searching for a bootloader or writing firmware.
 

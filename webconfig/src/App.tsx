@@ -195,7 +195,7 @@ function HatIndicator({ value }: { value: number | null }) {
 //     prompted to release / not touch inputs.
 //   Phase 2 ("active"): wait for the first NEW button bit or for an axis
 //     to deviate from its baseline midpoint by max(noise*5, 500 raw).
-//     Button triggers commit immediately. Axis triggers latch the axis
+//     Buttons submit a binding immediately. Axis triggers latch the axis
 //     identity and move to phase 3.
 //   Phase 3 ("tracking"): keep accumulating the peak value on the latched
 //     axis. Commit when the axis returns to within noise band of the
@@ -842,6 +842,7 @@ export default function App() {
   ) {
     if (!config) return
     const current = getBinding(config, channel, slot)
+    if (pendingWrites === 0 && current[key] === value) return
     const next: InputBinding = { ...current, [key]: value }
     await applyBinding(channel, slot, next)
   }
@@ -2554,29 +2555,17 @@ function NumberField({
   min?: number
   max?: number
 }) {
-  const [local, setLocal] = useDraft(value, () => String(value))
   return (
     <div className="space-y-1">
       <Label className="block text-xs leading-6 text-muted-foreground">{label}</Label>
-      <Input
-        type="number"
-        value={local}
-        min={min}
-        max={max}
-        onChange={(e) => setLocal(e.currentTarget.value)}
-        onBlur={() => {
-          const n = Math.max(min, Math.min(max, Number(local) | 0))
-          if (n !== value) onChange(n)
-          setLocal(String(n))
-        }}
-      />
+      <ConfigNumberInput value={value} min={min} max={max} onCommit={onChange} />
     </div>
   )
 }
 
 // Only unsubmitted text lives in the field. After blur the confirmed prop
 // is authoritative. A late reply cannot clear text typed since that blur.
-function OutputNumberInput({
+function ConfigNumberInput({
   value,
   min,
   max,
@@ -2618,14 +2607,15 @@ function SliderField({
 }: {
   label: string
   value: number
-  onChange: (v: number) => void
+  onChange: (v: number) => void | Promise<void>
   max?: number
 }) {
   // Local state lets the bar / percentage update at drag rate while we
   // postpone the firmware roundtrip until the user releases the thumb.
   // A 64-step slider over a 65535 range would otherwise emit ~1000 set_binding
   // commands per full sweep.
-  const [local, setLocal] = useDraft(value, () => value)
+  const [draft, setDraft] = useDraft<number>(value)
+  const local = draft ?? value
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between">
@@ -2639,11 +2629,18 @@ function SliderField({
         step={64}
         onValueChange={(v) => {
           const val = v[0]
-          if (val !== undefined) setLocal(val)
+          if (val !== undefined) setDraft(val)
         }}
-        onValueCommit={(v) => {
+        onValueCommit={async (v) => {
           const val = v[0]
-          if (val !== undefined && val !== value) onChange(val)
+          if (val === undefined || val === value) return
+          // Direct output follows telemetry. A calibration write settles on
+          // acknowledgement or rejection, then the confirmed prop takes over.
+          const write = onChange(val)
+          if (write) {
+            await write
+            setDraft((current) => (current === val ? null : current))
+          }
         }}
       />
     </div>
@@ -2672,12 +2669,11 @@ function RangeSliderField({
   max?: number
   step?: number
   format: (v: number) => string
-  onCommitLow: (v: number) => void
-  onCommitHigh: (v: number) => void
+  onCommitLow: (v: number) => Promise<void>
+  onCommitHigh: (v: number) => Promise<void>
 }) {
-  // Joined key: the draft is a fresh array every render, so the comparison has
-  // to be on the two scalars that actually define it.
-  const [local, setLocal] = useDraft<[number, number]>(`${low}:${high}`, () => [low, high])
+  const [draft, setDraft] = useDraft<[number, number]>(`${low}:${high}`)
+  const local: [number, number] = draft ?? [low, high]
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between">
@@ -2693,14 +2689,15 @@ function RangeSliderField({
         step={step}
         onValueChange={(v) => {
           const [v0, v1] = v
-          if (v0 !== undefined && v1 !== undefined) setLocal([v0, v1])
+          if (v0 !== undefined && v1 !== undefined) setDraft([v0, v1])
         }}
-        onValueCommit={(v) => {
+        onValueCommit={async (v) => {
           const [v0, v1] = v
-          if (v0 !== undefined && v1 !== undefined) {
-            if (v0 !== low) onCommitLow(v0)
-            if (v1 !== high) onCommitHigh(v1)
-          }
+          if (v0 === undefined || v1 === undefined) return
+          if (v0 !== low) await onCommitLow(v0)
+          if (v1 !== high) await onCommitHigh(v1)
+          // Dismiss a rejected draft even when the confirmed values never changed.
+          setDraft((current) => (current?.[0] === v0 && current[1] === v1 ? null : current))
         }}
       />
     </div>
@@ -2968,7 +2965,7 @@ function OutputsView({
             <Label className="block text-xs leading-6 text-muted-foreground">
               Pulse width (ms)
             </Label>
-            <OutputNumberInput
+            <ConfigNumberInput
               id="pulse-ms"
               className="w-32"
               min={10}
@@ -3015,30 +3012,17 @@ function OutputsView({
   )
 }
 
-/**
- * Local draft state for a control the user edits at interaction rate (typing in
- * a number field, dragging a slider) that must still adopt the authoritative
- * value whenever it changes underneath — a config reload, a reset to defaults,
- * or the wizard writing the field.
- *
- * This is React's "adjust state when a prop changes" pattern: compare against
- * the previous source during render and re-seed immediately. The obvious
- * alternative — `useEffect(() => setLocal(value), [value])` — commits a render
- * showing the stale draft and only then re-renders with the new one, which is a
- * wasted pass and what `react-hooks/set-state-in-effect` flags.
- *
- * `source` must be a primitive so the identity comparison is meaningful; for a
- * composite draft (a range slider's two thumbs) pass a joined string and build
- * the object in `seed`, which only runs when `source` actually changes.
- */
-function useDraft<D>(source: unknown, seed: () => D): [D, (value: D) => void] {
-  const [draft, setDraft] = useState(seed)
+// A slider borrows its confirmed value until the user moves it. Discard the
+// draft during render when telemetry or a config reload changes that value.
+// Use a primitive key so a range slider can compare both endpoints together.
+function useDraft<D>(source: number | string) {
+  const [draft, setDraft] = useState<D | null>(null)
   const [prevSource, setPrevSource] = useState(source)
-  if (!Object.is(source, prevSource)) {
+  if (source !== prevSource) {
     setPrevSource(source)
-    setDraft(seed())
+    setDraft(null)
   }
-  return [draft, setDraft]
+  return [draft, setDraft] as const
 }
 
 function GearDacRow({
@@ -3055,8 +3039,8 @@ function GearDacRow({
   return (
     <>
       <div className="font-mono">{gear.replace('gear_', '')}</div>
-      <OutputNumberInput value={dac.x} min={0} max={4095} onCommit={(v) => onUpdate('x', v)} />
-      <OutputNumberInput value={dac.y} min={0} max={4095} onCommit={(v) => onUpdate('y', v)} />
+      <ConfigNumberInput value={dac.x} min={0} max={4095} onCommit={(v) => onUpdate('x', v)} />
+      <ConfigNumberInput value={dac.y} min={0} max={4095} onCommit={(v) => onUpdate('y', v)} />
       <Button variant="outline" size="sm" onClick={onTest}>
         <Play className="h-3.5 w-3.5" />
       </Button>
