@@ -1,8 +1,7 @@
 import type { VersionInfo } from './types'
 
 export type FirmwareReconnectResult =
-  | { connected: true; version: VersionInfo }
-  | { connected: false; error: string | null }
+  { connected: true; version: VersionInfo } | { connected: false; error: string | null }
 
 /** Flash success and serial confirmation are separate outcomes. A fresh board has no serial grant. */
 export async function completeFirmwareUpdate({

@@ -99,15 +99,7 @@ export interface GearDac {
 }
 
 export type GearKey =
-  | 'gear_R'
-  | 'gear_1'
-  | 'gear_2'
-  | 'gear_3'
-  | 'gear_4'
-  | 'gear_5'
-  | 'gear_6'
-  | 'gear_7'
-  | 'gear_N'
+  'gear_R' | 'gear_1' | 'gear_2' | 'gear_3' | 'gear_4' | 'gear_5' | 'gear_6' | 'gear_7' | 'gear_N'
 
 // Each channel carries up to MAX_BINDINGS_PER_CHANNEL bindings. Buttons OR
 // together, axes MAX together. Empty slots have type === "none".
@@ -136,13 +128,7 @@ export interface Config {
 }
 
 export type ChannelKey =
-  | GearKey
-  | 'shift_up'
-  | 'shift_down'
-  | 'handbrake'
-  | 'throttle'
-  | 'brake'
-  | 'clutch'
+  GearKey | 'shift_up' | 'shift_down' | 'handbrake' | 'throttle' | 'brake' | 'clutch'
 
 export interface DeviceSlot {
   slot: number
