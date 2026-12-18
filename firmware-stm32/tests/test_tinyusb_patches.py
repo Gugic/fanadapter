@@ -25,7 +25,8 @@ def pristine(text, filename):
     text = text.replace("\r\n", "\n")
     replacements = REPLACEMENTS[filename]
     if patches.MARKER in text:
-        patches.patched_source(text, replacements, filename)  # Reject a damaged starting checkout.
+        # Validate and normalize cached patches before undoing the canonical blocks.
+        text = patches.patched_source(text, replacements, filename)
         for old, new, _ in reversed(replacements):
             text = text.replace(new, old)
     patches.patched_source(text, replacements, filename)  # Verify the resulting unpatched fixture.
@@ -68,6 +69,26 @@ class TinyUsbPatchTests(unittest.TestCase):
             self.fixture(root, sources)
             patches.apply_patches(root)
             self.assertEqual(sources["hcd_dwc2.c"], (root / DRIVERS / "hcd_dwc2.c").read_text())
+
+    def test_pre_45_host_cache_normalizes_only_the_historical_comment(self):
+        filename = "hcd_dwc2.c"
+        current = patches.patched_source(self.original[filename], patches.REPLACEMENTS, filename)
+        cached = current.replace("token-post failure hardening", "the single-device input-freeze fix", 1)
+        self.assertNotEqual(current, cached)
+        self.assertEqual(pristine(cached, filename), self.original[filename])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root, {**self.original, filename: cached.replace("\n", "\r\n")})
+            for _ in range(2):
+                patches.apply_patches(root)
+                self.assertEqual((root / DRIVERS / filename).read_bytes(), current.encode())
+
+        for drift in ("the single-device input-freeze fix", "    channel_dealloc(dwc2, ch_id);"):
+            with self.subTest(drift=drift):
+                damaged = cached.replace(drift, "unexpected change", 1)
+                self.assertNotEqual(damaged, cached)
+                with self.assertRaises(patches.PatchError):
+                    patches.patched_source(damaged, patches.REPLACEMENTS, filename)
 
     def test_crlf_fresh_and_already_patched(self):
         for filename, original in self.original.items():

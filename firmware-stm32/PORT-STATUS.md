@@ -91,8 +91,11 @@ request, and the 256-byte console line buffer is large enough.
 
 `apply_tinyusb_patches.py` backports only the driver change from
 [TinyUSB PR #3293](https://github.com/hathach/tinyusb/pull/3293) onto pinned commit
-`86ad6e56c1700e85f1c5678607a762cfe3aa2f47`; the existing host patches remain intact. Builds verify
-complete replacement blocks, rejecting partial patches or drift even when marker comments remain.
+`86ad6e56c1700e85f1c5678607a762cfe3aa2f47`; the existing host patches remain intact. PlatformIO
+can retain a patched `hcd_dwc2.c` from before [#45](https://github.com/Gugic/fanadapter/pull/45)
+renamed “the single-device input-freeze fix” to “token-post failure hardening”. The build
+normalizes that exact comment before checking the complete replacement blocks. Partial patches
+and code changes still fail verification even when marker comments remain.
 `tests/test_tinyusb_patches.py` compiles the fetched receive handlers, proves the unpatched version
 fails, and checks zero/short/full/fragmented packets plus EP0 accounting after patching. It also
 checks fresh/repeated application, CRLF, damaged patches and preservation of the host patches.

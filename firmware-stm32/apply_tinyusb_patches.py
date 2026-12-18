@@ -216,6 +216,14 @@ def patched_source(src, replacements, filename):
     if present and present != expected_markers:
         raise PatchError("%s: partial patch state: %d of %d markers present"
                          % (filename, present, expected_markers))
+    if present and filename == "hcd_dwc2.c":
+        # PlatformIO may retain the host patch from before PR #45 reworded this line.
+        # Normalize only that exact comment, then verify every complete block below.
+        src = src.replace(
+            "\n  // FANADAPTER PATCH — the single-device input-freeze fix (see PORT-STATUS.md).\n",
+            "\n  // FANADAPTER PATCH — token-post failure hardening (see PORT-STATUS.md).\n",
+            1,
+        )
     if not present:
         for old, new, count in replacements:
             found = src.count(old)
