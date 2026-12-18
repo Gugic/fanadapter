@@ -80,7 +80,7 @@ jobs:
 
       - name: Cache SimHub install
         id: simhub-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.simhub.outputs.dir }}
           key: ${{ runner.os }}-simhub-${{ steps.simhub.outputs.version }}
