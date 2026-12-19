@@ -113,7 +113,9 @@ rejects a binding, release the control and dismiss the error to retry the same s
 
 **Save** stays disabled while edits are pending. If the adapter rejects a pulse width, DAC value,
 gear mode or axis calibration, the control returns to its confirmed value. Other accepted edits
-stay unsaved until you save them.
+stay unsaved until you save them. Manual calibration edits to the same input use the last
+accepted binding. Live recalibration sends both measured endpoints together.
+
 If the adapter rejects **Reboot** or a bootloader request, the session and unsaved edits remain
 available. **Flash** shows the rejection before searching for a bootloader or writing firmware.
 

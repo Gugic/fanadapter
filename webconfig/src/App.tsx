@@ -262,6 +262,10 @@ interface WizardState {
   index: number
 }
 
+type CalibrationEdit = Partial<
+  Pick<InputBinding, 'rawMin' | 'rawMax' | 'deadzoneLow' | 'deadzoneHigh' | 'threshold' | 'invert'>
+>
+
 // ------------------ App ------------------
 
 export default function App() {
@@ -274,6 +278,7 @@ export default function App() {
   const [config, setConfig] = useState<Config | null>(null)
   const [pendingWrites, setPendingWrites] = useState(0)
   const [saving, setSaving] = useState(false)
+  const bindingWrites = useRef(new Map<string, Promise<InputBinding>>())
   const dacWrites = useRef(new Map<GearKey, Promise<GearDac>>())
   const [outputs, setOutputs] = useState<OutputsEvent | null>(null)
   // Rolling buffer of firmware log lines (non-JSON output from Serial.println).
@@ -823,28 +828,42 @@ export default function App() {
     }
   }
 
-  function applyBinding(channel: ChannelKey, slot: number, b: InputBinding) {
-    return writeConfig(async () => {
-      await client.setBinding(channel, slot, b as unknown as Record<string, unknown>)
-      setConfigBinding(channel, slot, b)
+  // set_binding replaces the entire slot. A queued edit must build on the last
+  // accepted binding, even if the preceding write failed or the tab changed.
+  async function applyBinding(
+    channel: ChannelKey,
+    slot: number,
+    edit: InputBinding | CalibrationEdit,
+  ) {
+    if (!config) return false
+    const key = `${channel}:${slot}`
+    const writes = bindingWrites.current
+    const previous = writes.get(key)
+    let confirmed = getBinding(config, channel, slot)
+    const accepted = writeConfig(async () => {
+      if (previous) confirmed = await previous
+      const next = { ...confirmed, ...edit }
+      await client.setBinding(channel, slot, next)
+      confirmed = next
+      setConfigBinding(channel, slot, next)
     })
+    const tail = accepted.then(() => confirmed)
+    writes.set(key, tail)
+    await tail
+    if (writes.get(key) === tail) writes.delete(key)
+    return accepted
   }
 
   async function unbind(channel: ChannelKey, slot: number) {
-    await applyBinding(channel, slot, { ...NONE_BINDING })
+    await applyBinding(channel, slot, NONE_BINDING)
   }
 
-  async function updateBindingField<K extends keyof InputBinding>(
-    channel: ChannelKey,
-    slot: number,
-    key: K,
-    value: InputBinding[K],
-  ) {
+  async function updateCalibration(channel: ChannelKey, slot: number, edit: CalibrationEdit) {
     if (!config) return
     const current = getBinding(config, channel, slot)
-    if (pendingWrites === 0 && current[key] === value) return
-    const next: InputBinding = { ...current, [key]: value }
-    await applyBinding(channel, slot, next)
+    const fields = Object.keys(edit) as (keyof CalibrationEdit)[]
+    if (pendingWrites === 0 && fields.every((field) => current[field] === edit[field])) return
+    await applyBinding(channel, slot, edit)
   }
 
   async function pushGearDac(gear: GearKey, axis: keyof GearDac, value: number) {
@@ -1079,7 +1098,7 @@ export default function App() {
                   pending={pendingWrites > 0}
                   onCapture={beginCapture}
                   onUnbind={unbind}
-                  onUpdateField={updateBindingField}
+                  onCalibrate={updateCalibration}
                   onSetGearMode={pushGearMode}
                   onStartWizard={startWizard}
                 />
@@ -1894,7 +1913,7 @@ function MappingsView({
   pending,
   onCapture,
   onUnbind,
-  onUpdateField,
+  onCalibrate,
   onSetGearMode,
   onStartWizard,
 }: {
@@ -1906,12 +1925,7 @@ function MappingsView({
   pending: boolean
   onCapture: (c: ChannelKey, slot: number) => void
   onUnbind: (c: ChannelKey, slot: number) => void
-  onUpdateField: <K extends keyof InputBinding>(
-    c: ChannelKey,
-    slot: number,
-    k: K,
-    v: InputBinding[K],
-  ) => Promise<void>
+  onCalibrate: (c: ChannelKey, slot: number, edit: CalibrationEdit) => Promise<void>
   onSetGearMode: (mode: 'hold' | 'latch') => void
   onStartWizard: (title: string, steps: WizardStep[]) => void
 }) {
@@ -2006,7 +2020,7 @@ function MappingsView({
                   pending={pending}
                   onCapture={(slot) => onCapture(key, slot)}
                   onUnbind={(slot) => onUnbind(key, slot)}
-                  onUpdateField={(slot, k, v) => onUpdateField(key, slot, k, v)}
+                  onCalibrate={(slot, edit) => onCalibrate(key, slot, edit)}
                 />
               </div>
             ))}
@@ -2180,7 +2194,7 @@ function ChannelEditor({
   pending,
   onCapture,
   onUnbind,
-  onUpdateField,
+  onCalibrate,
 }: {
   channel: ChannelKey
   bindings: ChannelBindings
@@ -2191,11 +2205,7 @@ function ChannelEditor({
   pending: boolean
   onCapture: (slot: number) => void
   onUnbind: (slot: number) => void
-  onUpdateField: <K extends keyof InputBinding>(
-    slot: number,
-    k: K,
-    v: InputBinding[K],
-  ) => Promise<void>
+  onCalibrate: (slot: number, edit: CalibrationEdit) => Promise<void>
 }) {
   // ch should always be found (ChannelKey is the exhaustive union over
   // CHANNELS.key), but guard with `?.` so a missing entry can't crash the UI.
@@ -2242,7 +2252,7 @@ function ChannelEditor({
           showRemove={populated.length > 1 || (bindings[slot]?.type ?? 'none') !== 'none'}
           onCapture={() => onCapture(slot)}
           onUnbind={() => onUnbind(slot)}
-          onUpdateField={(k, v) => onUpdateField(slot, k, v)}
+          onCalibrate={(edit) => onCalibrate(slot, edit)}
         />
       ))}
 
@@ -2273,7 +2283,7 @@ function BindingSlotRow({
   showRemove,
   onCapture,
   onUnbind,
-  onUpdateField,
+  onCalibrate,
 }: {
   channel: ChannelKey
   slot: number
@@ -2287,7 +2297,7 @@ function BindingSlotRow({
   showRemove: boolean
   onCapture: () => void
   onUnbind: () => void
-  onUpdateField: <K extends keyof InputBinding>(k: K, v: InputBinding[K]) => Promise<void>
+  onCalibrate: (edit: CalibrationEdit) => Promise<void>
 }) {
   return (
     <div className="space-y-3 rounded-md border bg-card/40 p-3">
@@ -2320,7 +2330,7 @@ function BindingSlotRow({
           liveSlots={liveSlots}
           axisMax={axisMax}
           isAxisChannel={isAxisChannel}
-          onUpdateField={onUpdateField}
+          onCalibrate={onCalibrate}
         />
       )}
     </div>
@@ -2338,14 +2348,14 @@ function AxisCalibration({
   liveSlots,
   axisMax,
   isAxisChannel,
-  onUpdateField,
+  onCalibrate,
 }: {
   binding: InputBinding
   devices: DeviceSlot[]
   liveSlots: Map<number, LiveSlot>
   axisMax: Map<string, number>
   isAxisChannel: boolean
-  onUpdateField: <K extends keyof InputBinding>(k: K, v: InputBinding[K]) => Promise<void>
+  onCalibrate: (edit: CalibrationEdit) => Promise<void>
 }) {
   // MAX raw across all slots whose VID/PID matches this binding (mirrors
   // the firmware's same-VID/PID aggregation).
@@ -2413,13 +2423,10 @@ function AxisCalibration({
       const acc = sampleRef.current
       sampleRef.current = null
       setSampleUntil(null)
-      if (acc) {
-        void onUpdateField('rawMin', acc.min)
-        void onUpdateField('rawMax', acc.max)
-      }
+      if (acc) void onCalibrate({ rawMin: acc.min, rawMax: acc.max })
     }, 200)
     return () => clearInterval(id)
-  }, [sampleUntil, onUpdateField])
+  }, [sampleUntil, onCalibrate])
 
   function startCaptureMinMax() {
     sampleRef.current = { min: liveRaw, max: liveRaw }
@@ -2474,12 +2481,12 @@ function AxisCalibration({
           <NumberField
             label="rawMin"
             value={binding.rawMin}
-            onChange={(v) => onUpdateField('rawMin', v)}
+            onChange={(v) => onCalibrate({ rawMin: v })}
           />
           <NumberField
             label="rawMax"
             value={binding.rawMax}
-            onChange={(v) => onUpdateField('rawMax', v)}
+            onChange={(v) => onCalibrate({ rawMax: v })}
           />
         </div>
       </div>
@@ -2516,14 +2523,14 @@ function AxisCalibration({
           max={65535}
           step={64}
           format={(v) => pct(v, 65535)}
-          onCommitLow={(v) => onUpdateField('deadzoneLow', v)}
-          onCommitHigh={(v) => onUpdateField('deadzoneHigh', v)}
+          onCommitLow={(v) => onCalibrate({ deadzoneLow: v })}
+          onCommitHigh={(v) => onCalibrate({ deadzoneHigh: v })}
         />
         {!isAxisChannel && (
           <SliderField
             label="Threshold (button trigger)"
             value={binding.threshold}
-            onChange={(v) => onUpdateField('threshold', v)}
+            onChange={(v) => onCalibrate({ threshold: v })}
           />
         )}
       </div>
@@ -2535,7 +2542,7 @@ function AxisCalibration({
         <Switch
           id={invertId}
           checked={binding.invert}
-          onCheckedChange={(v) => onUpdateField('invert', v)}
+          onCheckedChange={(v) => onCalibrate({ invert: v })}
         />
       </div>
     </div>
@@ -2648,9 +2655,8 @@ function SliderField({
 }
 
 // Two-thumb slider for a [low, high] pair. Same local-state / commit-on-release
-// approach as SliderField. Only the thumb that actually moved is committed —
-// a single Radix commit only changes one thumb, so we never issue two updates
-// from one stale binding (which would race in updateBindingField).
+// approach as SliderField. Only commit the thumb that moved so a pending
+// edit to the other endpoint can finish independently.
 function RangeSliderField({
   label,
   low,

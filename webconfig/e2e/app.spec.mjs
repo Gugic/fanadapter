@@ -243,6 +243,62 @@ test('rejected calibration fields show the last confirmed binding', async ({ pag
   await expect.soft(low).toHaveAttribute('aria-valuenow', '0')
 })
 
+function throttleRange(rawMin, rawMax) {
+  return { channel: 'throttle', slot: 0, binding: { rawMin, rawMax } }
+}
+
+for (const outcome of ['accepted', 'rejected']) {
+  test(`overlapping calibration edits use the confirmed minimum after the first write is ${outcome}`, async ({
+    page,
+  }) => {
+    await connect(page)
+    await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
+    const rawMin = page.getByRole('spinbutton').nth(0)
+    const rawMax = page.getByRole('spinbutton').nth(1)
+    await replyToNext(page, 'set_binding')
+    await rawMin.fill('30')
+    await rawMax.focus()
+    const first = throttleRange(30, 65535)
+    await expect.poll(() => commandsFor(page, 'set_binding')).toMatchObject([first])
+
+    await rawMax.fill('60000')
+    await rawMax.blur()
+    await releaseReply(page, outcome === 'accepted' ? { ok: true } : badJson)
+    if (outcome === 'rejected') await dismissRejection(page, 'set_binding')
+
+    const confirmedMin = outcome === 'accepted' ? 30 : 0
+    await expect
+      .poll(() => commandsFor(page, 'set_binding'))
+      .toMatchObject([first, throttleRange(confirmedMin, 60000)])
+    await expect(page.getByRole('button', { name: /^Save/ })).toBeEnabled()
+    await expect(rawMin).toHaveValue(String(confirmedMin))
+    await expect(rawMax).toHaveValue('60000')
+  })
+}
+
+test('live calibration commits the sampled minimum and maximum in one binding', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await connect(page)
+  await page.getByRole('tab', { name: 'Mappings', exact: true }).click()
+  const sample = async (value) => {
+    await page.evaluate((value) => {
+      window.adapterFixture.emit({ event: 'live', slot: 0, buttons: 0, axes: [value] })
+    }, value)
+    await expect(page.getByText(`${value}/65535`, { exact: true })).toBeVisible()
+  }
+  // The sampler seeds both endpoints from the current reading.
+  await sample(500)
+  await page.getByRole('button', { name: /Recalibrate from live/ }).click()
+  await sample(59000)
+  await page.clock.fastForward(4000)
+  await expect(page.getByRole('button', { name: /^Save/ })).toBeEnabled()
+  expect(await commandsFor(page, 'set_binding')).toMatchObject([throttleRange(500, 59000)])
+  await expect(page.getByRole('spinbutton').nth(0)).toHaveValue('500')
+  await expect(page.getByRole('spinbutton').nth(1)).toHaveValue('59000')
+})
+
 test('rejected reboot preserves the serial session and unsaved edits', async ({ page }) => {
   await connectWithUnsavedPulse(page)
   await replyToNext(page, 'reboot', badJson)
