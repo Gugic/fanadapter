@@ -276,6 +276,8 @@ export default function App() {
   const firmwareRef = useRef<VersionInfo | null>(null)
   const [devices, setDevices] = useState<DeviceSlot[]>([])
   const [config, setConfig] = useState<Config | null>(null)
+  const [resetState, setResetState] = useState<'idle' | 'pending' | 'retry' | 'reconnect'>('idle')
+  const unreadResetPort = useRef<object | null>(null)
   const [pendingWrites, setPendingWrites] = useState(0)
   const [saving, setSaving] = useState(false)
   const bindingWrites = useRef(new Map<string, Promise<InputBinding>>())
@@ -327,9 +329,12 @@ export default function App() {
     const devs = await client.listDevices()
     setDevices(devs)
     const cfg = await client.getConfig()
-    setConfig(cfg)
     await client.setLiveInputs(true)
     await client.setLiveOutputs(true)
+    // Recover an acknowledged reset only on the port that still needed readback.
+    setDirty(unreadResetPort.current !== null && unreadResetPort.current === client.portIdentity)
+    unreadResetPort.current = null
+    setConfig(cfg)
     setStatus('')
     return v
   }, [client])
@@ -391,6 +396,7 @@ export default function App() {
     setConnected(false)
     setDevices([])
     setConfig(null)
+    setResetState('idle')
     setLiveSlots(new Map())
     setAxisMax(new Map())
     setOutputs(null)
@@ -956,7 +962,8 @@ export default function App() {
     setWizard(null)
   }
 
-  const canSave = dirty && !saving && pendingWrites === 0
+  const canReset = config !== null && resetState === 'idle' && !saving && pendingWrites === 0
+  const canSave = dirty && canReset
 
   async function handleSave() {
     if (!canSave) return
@@ -975,11 +982,42 @@ export default function App() {
     }
   }
 
-  async function handleReset() {
-    await writeConfig(async () => {
-      await client.resetConfig()
+  async function readResetConfig() {
+    setResetState('pending')
+    try {
       setConfig(await client.getConfig())
-    })
+      unreadResetPort.current = null
+      setResetState('idle')
+    } catch (e) {
+      // A late reply after a timeout can be assigned to the next request.
+      setResetState(e instanceof FirmwareCommandError ? 'retry' : 'reconnect')
+      reportError(e)
+    }
+  }
+
+  async function handleReset() {
+    if (!canReset) return
+    closeWizard()
+    setResetState('pending')
+    try {
+      await client.resetConfig()
+    } catch (e) {
+      // Only an explicit rejection confirms the previous settings are still valid.
+      if (e instanceof FirmwareCommandError) {
+        setResetState('idle')
+      } else {
+        setConfig(null)
+        setResetState('reconnect')
+      }
+      reportError(e)
+      return
+    }
+    // Reset has changed RAM even if the following read fails. Never offer Save
+    // against the pre-reset snapshot, and never repeat the reset on retry.
+    unreadResetPort.current = client.portIdentity
+    setConfig(null)
+    setDirty(true)
+    await readResetConfig()
   }
 
   // A successful reset can take USB down before its reply reaches the browser.
@@ -1023,6 +1061,7 @@ export default function App() {
         version={version}
         dirty={dirty}
         canSave={canSave}
+        canReset={canReset}
         status={status}
         onConnect={handleConnect}
         onDisconnect={handleDisconnect}
@@ -1046,7 +1085,29 @@ export default function App() {
       <main className="container mx-auto max-w-5xl px-4 py-6">
         {!connected ? (
           <ConnectGate supported={supported} onConnect={handleConnect} />
-        ) : !config ? (
+        ) : resetState === 'retry' || resetState === 'reconnect' ? (
+          <Alert>
+            <AlertCircle className="h-4 w-4" />
+            <AlertTitle>Adapter settings unavailable</AlertTitle>
+            <AlertDescription className="space-y-3">
+              {resetState === 'retry' ? (
+                <>
+                  <p>
+                    Reset changed the settings in RAM. Read them back before editing or saving.
+                    Retrying only reads the settings.
+                  </p>
+                  <Button size="sm" onClick={readResetConfig}>
+                    Retry readback
+                  </Button>
+                </>
+              ) : (
+                <p>
+                  Disconnect and reconnect to read the current settings before editing or saving.
+                </p>
+              )}
+            </AlertDescription>
+          </Alert>
+        ) : !config || resetState === 'pending' ? (
           <div className="flex items-center justify-center gap-2 py-12 text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading config…
           </div>
@@ -1147,6 +1208,7 @@ function Header({
   version,
   dirty,
   canSave,
+  canReset,
   status,
   supported,
   onConnect,
@@ -1160,6 +1222,7 @@ function Header({
   version: VersionInfo | null
   dirty: boolean
   canSave: boolean
+  canReset: boolean
   status: string
   supported: boolean
   onConnect: () => void
@@ -1207,6 +1270,7 @@ function Header({
                 variant="outline"
                 size="sm"
                 onClick={onReset}
+                disabled={!canReset}
                 title="Reset bindings in RAM (does not touch flash until Save)"
               >
                 <RotateCcw className="h-4 w-4" />

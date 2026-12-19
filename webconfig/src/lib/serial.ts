@@ -125,6 +125,11 @@ export class SerialClient {
     return !!this.port && !!this.writer
   }
 
+  // Compare by reference within this page. Two adapters can share USB IDs.
+  get portIdentity(): object | null {
+    return this.port
+  }
+
   on(listener: EventListener): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)

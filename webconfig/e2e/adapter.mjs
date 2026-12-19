@@ -105,6 +105,15 @@ export async function installAdapter(page) {
                 case 'get_config':
                   emit(config)
                   break
+                case 'set_pulse_ms':
+                  config.pulseMs = command.value
+                  emit({ ok: true })
+                  break
+                case 'reset_config':
+                  config.pulseMs = 50
+                  config.throttle = empty()
+                  emit({ ok: true })
+                  break
                 case 'pedals_status':
                   emit({ state: 'STREAMING', throttle: 0, brake: 0, clutch: 0, handbrake: 0 })
                   break

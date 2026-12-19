@@ -116,6 +116,12 @@ gear mode or axis calibration, the control returns to its confirmed value. Other
 stay unsaved until you save them. Manual calibration edits to the same input use the last
 accepted binding. Live recalibration sends both measured endpoints together.
 
+If the adapter rejects **Reset**, your existing edits remain available. Once it accepts the
+reset, the defaults are in RAM. If reading them back fails, editing and **Save** stay disabled.
+Use **Retry readback** to fetch the settings without resetting again. After a timeout, disconnect
+and reconnect to check the settings. Reconnecting to the same port in this tab recovers the
+unsaved reset after a failed readback. Only **Save** writes the defaults to flash.
+
 If the adapter rejects **Reboot** or a bootloader request, the session and unsaved edits remain
 available. **Flash** shows the rejection before searching for a bootloader or writing firmware.
 
