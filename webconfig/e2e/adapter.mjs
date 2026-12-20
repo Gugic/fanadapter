@@ -61,7 +61,8 @@ export async function installAdapter(page) {
     const decoder = new TextDecoder()
     const commands = []
     const emit = (message) => incoming.enqueue(encoder.encode(JSON.stringify(message) + '\n'))
-    window.adapterFixture = { commands, emit }
+    const fixture = { commands, emit, usbLookups: 0 }
+    window.adapterFixture = fixture
     const port = {
       getInfo: () => ({ usbVendorId: 0x1209, usbProductId: 0xfa00 }),
       async open() {
@@ -71,7 +72,7 @@ export async function installAdapter(page) {
           },
         })
         this.writable = new WritableStream({
-          write(chunk) {
+          async write(chunk) {
             buffer += decoder.decode(chunk, { stream: true })
             const lines = buffer.split('\n')
             buffer = lines.pop()
@@ -79,6 +80,16 @@ export async function installAdapter(page) {
               if (!line.trim()) continue
               const command = JSON.parse(line)
               commands.push(command)
+              if (fixture.nextReply?.cmd === command.cmd) {
+                const { message } = fixture.nextReply
+                fixture.nextReply = null
+                // Holding the stream write also keeps later replies in firmware FIFO order.
+                const { promise, resolve } = Promise.withResolvers()
+                fixture.reply = resolve
+                emit(message ?? (await promise))
+                fixture.reply = null
+                continue
+              }
               switch (command.cmd) {
                 case 'version':
                   emit({
@@ -93,6 +104,15 @@ export async function installAdapter(page) {
                   break
                 case 'get_config':
                   emit(config)
+                  break
+                case 'set_pulse_ms':
+                  config.pulseMs = command.value
+                  emit({ ok: true })
+                  break
+                case 'reset_config':
+                  config.pulseMs = 50
+                  config.throttle = empty()
+                  emit({ ok: true })
                   break
                 case 'pedals_status':
                   emit({ state: 'STREAMING', throttle: 0, brake: 0, clutch: 0, handbrake: 0 })
@@ -116,7 +136,10 @@ export async function installAdapter(page) {
     Object.defineProperty(navigator, 'usb', {
       configurable: true,
       value: {
-        getDevices: async () => [],
+        async getDevices() {
+          fixture.usbLookups++
+          return []
+        },
         requestDevice: async () => {
           throw new DOMException('No test bootloader', 'NotFoundError')
         },
