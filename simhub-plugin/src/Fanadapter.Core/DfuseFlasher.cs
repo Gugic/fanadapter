@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Threading;
 
 namespace Fanadapter.Core
@@ -62,7 +63,8 @@ namespace Fanadapter.Core
         private const byte STATE_DFU_IDLE = 2;
         private const byte STATE_DNBUSY = 4;
         private const byte STATE_DNLOAD_IDLE = 5;
-        private const byte STATE_MANIFEST = 7;
+        private const byte STATE_MANIFEST_SYNC = 6;
+        private const byte STATE_MANIFEST_WAIT_RESET = 8;
         private const byte STATE_ERROR = 10;
 
         // DfuSe command bytes (DNLOAD with wValue = 0)
@@ -154,24 +156,23 @@ namespace Fanadapter.Core
             }
             Report(onProgress, FlashPhase.Write, image.Length, image.Length);
 
-            // Leave: point at the app, zero-length download, final GETSTATUS kicks the manifest.
-            // The ROM jumps to the app and drops off the bus mid-transfer — errors past this
-            // point mean success.
+            // Only the final GETSTATUS can race the ROM jumping to the application.
+            // The caller confirms the running version after serial re-enumeration.
             Report(onProgress, FlashPhase.Leave, 0, 1);
             DfuseCommand(CMD_SET_ADDRESS, AppBase);
+            _dfu.ControlOut(DFU_DNLOAD, 2, Array.Empty<byte>());
             try
             {
-                _dfu.ControlOut(DFU_DNLOAD, 2, new byte[0]);
                 var st = GetStatus();
-                if (st.State != STATE_MANIFEST && st.Status != 0)
+                if (st.Status != 0 || st.State < STATE_MANIFEST_SYNC || st.State > STATE_MANIFEST_WAIT_RESET)
                 {
                     throw new InvalidOperationException(
                         $"unexpected manifest state {st.State}/{st.Status}");
                 }
             }
-            catch (Exception ex) when (!(ex is InvalidOperationException))
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 31 || ex.NativeErrorCode == 1167)
             {
-                // Device already rebooted into the app — the expected outcome.
+                // ERROR_GEN_FAILURE / ERROR_DEVICE_NOT_CONNECTED on USB removal.
             }
             Report(onProgress, FlashPhase.Leave, 1, 1);
         }

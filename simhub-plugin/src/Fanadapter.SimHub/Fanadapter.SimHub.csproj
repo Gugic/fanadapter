@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Fanadapter.Core\Fanadapter.Core.csproj" />
+    <InternalsVisibleTo Include="Fanadapter.SimHub.Tests" />
   </ItemGroup>
 
   <!-- Private=false throughout: SimHub already has these in its own directory

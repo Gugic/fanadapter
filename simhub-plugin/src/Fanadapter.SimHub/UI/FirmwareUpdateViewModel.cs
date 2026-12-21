@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -26,6 +28,8 @@ namespace Fanadapter.SimHub.UI
         private readonly Action<string> _log;
         private readonly Action<Action> _runOnUi;
         private readonly Func<string, Task> _reconnect;
+        private readonly Func<IDfuConnection> _openBootloader;
+        private readonly Func<List<SerialPortInfo>> _listPorts;
 
         public FirmwareUpdateViewModel(
             AdapterSession session,
@@ -33,23 +37,40 @@ namespace Fanadapter.SimHub.UI
             Action<string> log,
             Action<Action> runOnUi,
             Func<string, Task> reconnect)
+            : this(session, new FirmwareChannel(baseUrlOverride), log, runOnUi, reconnect,
+                  () => WinUsbDfuDevice.WaitAndOpen(10000, CancellationToken.None), PortLocator.List)
+        {
+        }
+
+        internal FirmwareUpdateViewModel(AdapterSession session, FirmwareChannel channel,
+            Action<string> log, Action<Action> runOnUi, Func<string, Task> reconnect,
+            Func<IDfuConnection> openBootloader, Func<List<SerialPortInfo>> listPorts)
         {
             _session = session;
-            _channel = new FirmwareChannel(baseUrlOverride);
+            _channel = channel;
+            _openBootloader = openBootloader;
+            _listPorts = listPorts;
             _log = log;
             _runOnUi = runOnUi;
             _reconnect = reconnect;
             UpdateCommand = new RelayCommand(() => _ = RunUpdateAsync(), () => CanUpdate);
-            BrowseCommand = new RelayCommand(Browse, () => !IsRunning);
+            CheckCommand = new RelayCommand(() => _ = RefreshManifestAsync(), () => !IsRunning && !_checking);
+            BrowseCommand = new RelayCommand(() =>
+            {
+                if (_localImage == null) Browse();
+                else SelectImage(null, null);
+            }, () => !IsRunning);
         }
 
         public RelayCommand UpdateCommand { get; }
+        public RelayCommand CheckCommand { get; }
 
-        /// <summary>Pick a local development/recovery .bin without downloading a release.</summary>
+        /// <summary>Pick a local .bin or switch back to the published release.</summary>
         public RelayCommand BrowseCommand { get; }
 
         private FirmwareManifest _manifest;
-        private bool _checked;
+        private bool _checking;
+        private (string Port, string Version)? _pendingConfirmation;
 
         private byte[] _localImage;
         private string _localFileName;
@@ -64,6 +85,8 @@ namespace Fanadapter.SimHub.UI
                 OnPropertyChanged();
                 _runOnUi(() =>
                 {
+                    OnPropertyChanged(nameof(CanUpdate));
+                    CheckCommand.RaiseCanExecuteChanged();
                     UpdateCommand.RaiseCanExecuteChanged();
                     BrowseCommand.RaiseCanExecuteChanged();
                 });
@@ -84,17 +107,22 @@ namespace Fanadapter.SimHub.UI
             private set { _progressPercent = value; OnPropertyChanged(); }
         }
 
-        /// <summary>Beside the button: the picked file if any, else the published build's version.</summary>
-        public string LatestText =>
-            _localFileName != null
-                ? "file: " + _localFileName
-                : _manifest == null
-                    ? (_checked ? "latest: unavailable (offline / release unavailable)" : "latest: checking…")
-                    : string.Format("latest: {0} · {1}", _manifest.Version, _manifest.Commit);
+        public string LatestText
+        {
+            get
+            {
+                if (_checking) return "Checking for firmware updates…";
+                if (_manifest == null) return "Latest firmware unavailable. Check again when online.";
+                var commit = _manifest.Commit;
+                return "Latest firmware: " + _manifest.Version +
+                    (string.IsNullOrEmpty(commit) ? "" : " · " + commit.Substring(0, Math.Min(7, commit.Length)));
+            }
+        }
 
-        /// <summary>"Flash <file>" vs "Update firmware" so the button says which source it will use.</summary>
+        /// <summary>Show which source the next update will use.</summary>
         public string UpdateButtonText =>
             _localFileName != null ? "Flash " + _localFileName : "Update firmware";
+        public string BrowseButtonText => _localImage == null ? "Browse .bin…" : "Use release";
 
         /// <summary>
         /// A source is available (a picked file, or a published build) and the target can take it:
@@ -103,7 +131,8 @@ namespace Fanadapter.SimHub.UI
         /// is exactly how it recovers.
         /// </summary>
         public bool CanUpdate =>
-            !IsRunning && (_localImage != null || _manifest != null) &&
+            !IsRunning && _session.State != ConnectionState.Connecting &&
+            (_localImage != null || (!_checking && _manifest != null)) &&
             (!_session.IsConnected || (_session.Version?.SupportsDfu ?? false));
 
         private void Browse()
@@ -123,45 +152,62 @@ namespace Fanadapter.SimHub.UI
                          " does not look like adapter firmware (no Cortex-M vector table).");
                     return;
                 }
-                _localImage = raw;
-                _localFileName = Path.GetFileName(dlg.FileName);
+                SelectImage(raw, Path.GetFileName(dlg.FileName));
             }
             catch (Exception ex)
             {
                 _log("could not read " + dlg.FileName + ": " + ex.Message);
-                return;
             }
+        }
+
+        private void SelectImage(byte[] image, string name)
+        {
+            _localImage = image;
+            _localFileName = name;
             _runOnUi(() =>
             {
-                OnPropertyChanged(nameof(LatestText));
+                OnPropertyChanged(nameof(CanUpdate));
                 OnPropertyChanged(nameof(UpdateButtonText));
+                OnPropertyChanged(nameof(BrowseButtonText));
                 UpdateCommand.RaiseCanExecuteChanged();
             });
         }
 
-        /// <summary>Called by the owner on connect (and once at startup) — never throws.</summary>
+        /// <summary>Refresh the release at pane creation or on demand, independently of the COM port.</summary>
         public async Task RefreshManifestAsync()
         {
+            if (_checking || IsRunning) return;
+            _checking = true;
+            NotifyReleaseChanged();
+            FirmwareManifest manifest = null;
             try
             {
-                _manifest = await _channel.TryGetManifestAsync(CancellationToken.None);
+                manifest = await _channel.TryGetManifestAsync(CancellationToken.None);
             }
-            catch
+            catch (Exception ex)
             {
-                _manifest = null;
+                _log("Firmware check failed: " + ex.Message);
             }
-            _checked = true;
-            _runOnUi(() =>
-            {
-                OnPropertyChanged(nameof(LatestText));
-                UpdateCommand.RaiseCanExecuteChanged();
-            });
+            _manifest = manifest;
+            _checking = false;
+            NotifyReleaseChanged();
         }
 
-        private async Task RunUpdateAsync()
+        private void NotifyReleaseChanged() => _runOnUi(() =>
         {
+            OnPropertyChanged(nameof(LatestText));
+            OnPropertyChanged(nameof(CanUpdate));
+            CheckCommand.RaiseCanExecuteChanged();
+            UpdateCommand.RaiseCanExecuteChanged();
+        });
+
+        internal async Task RunUpdateAsync()
+        {
+            if (!CanUpdate) return;
+            _pendingConfirmation = null;
             IsRunning = true;
             ProgressPercent = 0;
+            var release = _localImage == null ? _manifest : null;
             try
             {
                 byte[] image;
@@ -172,12 +218,10 @@ namespace Fanadapter.SimHub.UI
                 else
                 {
                     Status("Downloading firmware…");
-                    image = await _channel.GetImageAsync(CancellationToken.None, _manifest);
+                    image = await _channel.GetImageAsync(CancellationToken.None, release);
                 }
 
-                // Remember where to come back to before tearing the session down.
-                var portName = _session.PortName;
-
+                var portName = _session.IsConnected ? _session.PortName : null;
                 if (_session.IsConnected)
                 {
                     Status("Rebooting into the bootloader…");
@@ -185,23 +229,20 @@ namespace Fanadapter.SimHub.UI
                     {
                         await _session.Protocol.DfuAsync();
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (!(ex is FirmwareErrorException))
                     {
-                        // The reply can race the reboot; the reset still happened. Log and go on.
+                        // A reboot can drop the port before its reply arrives.
                         _log("dfu command reply lost (" + ex.Message + ") — continuing");
                     }
                     _session.Disconnect(); // release the COM port; it is about to vanish anyway
                 }
 
                 Status("Waiting for the bootloader…");
-                WinUsbDfuDevice dfu = await Task.Run(
-                    () => WinUsbDfuDevice.WaitAndOpen(10000, CancellationToken.None));
+                var dfu = await Task.Run(_openBootloader);
                 if (dfu == null)
                 {
-                    Fail("The bootloader never appeared on USB. If the adapter is connected and " +
-                         "powered, Windows may be missing the WinUSB driver for \"STM32 " +
-                         "BOOTLOADER\" — installing STM32CubeProgrammer (or one Zadig run) fixes " +
-                         "that.");
+                    Fail("Bootloader not detected. No firmware was written. Check the USB connection " +
+                         "and WinUSB driver, or use BOOT0 and RST to enter DFU.");
                     return;
                 }
 
@@ -211,54 +252,69 @@ namespace Fanadapter.SimHub.UI
                     await Task.Run(() => new DfuseFlasher(dfu).Flash(image, OnFlashProgress));
                 }
 
-                Status("Waiting for the adapter…");
-                ProgressPercent = 0;
-                var deadline = Environment.TickCount + 15000;
-                for (;;)
-                {
-                    var adapters = await Task.Run(() => PortLocator.List());
-                    if (portName != null && adapters.Any(p => p.PortName == portName))
-                    {
-                        break;
-                    }
-                    // Recovery starts in DFU with no remembered COM port. Only
-                    // choose automatically when exactly one verified adapter returns.
-                    if (portName == null && adapters.Count == 1)
-                    {
-                        portName = adapters[0].PortName;
-                        break;
-                    }
-                    if (Environment.TickCount >= deadline)
-                    {
-                        Fail("Flashed, but the adapter did not re-enumerate its serial port " +
-                             "within 15 s — reconnect manually.");
-                        return;
-                    }
-                    await Task.Delay(1000);
-                }
-
-                Status("Reconnecting…");
-                await _reconnect(portName);
-                var v = _session.Version;
-                if (_session.IsConnected && v != null)
-                {
-                    Status("Updated to " + v.Version + ". All done.");
-                    _log("firmware updated to " + v.Version);
-                }
-                else
-                {
-                    Fail("Flashed, but reconnecting failed — hit Connect manually.");
-                }
+                _pendingConfirmation = (portName, release?.Version);
+                await ReconnectAsync(portName);
             }
             catch (Exception ex)
             {
-                Fail("Update failed: " + ex.Message + " — the bootloader keeps running after a " +
-                     "failed write; fix the issue and update again.");
+                if (_pendingConfirmation.HasValue)
+                    Fail("Firmware written. Click Connect to verify the version. " + ex.Message);
+                else
+                    Fail("Update failed: " + ex.Message);
             }
             finally
             {
                 IsRunning = false;
             }
+        }
+
+        private async Task ReconnectAsync(string portName)
+        {
+            Status("Firmware written. Waiting for the adapter…");
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                var adapters = await Task.Run(_listPorts);
+                // A recovery started in DFU can only auto-select a sole verified adapter.
+                if (portName == null && adapters.Count == 1)
+                    portName = adapters[0].PortName;
+                if (portName != null && adapters.Any(p => SamePort(p.PortName, portName)))
+                {
+                    _pendingConfirmation = (portName, _pendingConfirmation.Value.Version);
+                    Status("Reconnecting…");
+                    await _reconnect(portName);
+                    break;
+                }
+                await Task.Delay(1000);
+            }
+            _runOnUi(() =>
+            {
+                if (_pendingConfirmation.HasValue && !ConfirmVersion())
+                    Fail("Firmware written. Click Connect to verify the running version.");
+            });
+        }
+
+        private static bool SamePort(string a, string b) =>
+            string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+        // A manual Connect can finish verification without downloading or writing again.
+        private bool ConfirmVersion()
+        {
+            var pending = _pendingConfirmation;
+            var version = _session.Version;
+            if (!pending.HasValue || !_session.IsConnected || version?.SupportsDfu != true ||
+                string.IsNullOrEmpty(version.Version) ||
+                (pending.Value.Port != null && !SamePort(pending.Value.Port, _session.PortName)))
+                return false;
+
+            _pendingConfirmation = null;
+            var expected = pending.Value.Version;
+            var message = expected != null && expected != version.Version
+                ? $"Expected firmware {expected}, but the adapter reports {version.Version}. Check the selected device."
+                : $"Update complete. Adapter running firmware {version.Version}.";
+            Status(message);
+            _log(message);
+            return true;
         }
 
         private void OnFlashProgress(FlashProgress p)
@@ -294,6 +350,7 @@ namespace Fanadapter.SimHub.UI
         {
             _runOnUi(() =>
             {
+                if (!IsRunning) ConfirmVersion();
                 OnPropertyChanged(nameof(CanUpdate));
                 UpdateCommand.RaiseCanExecuteChanged();
             });

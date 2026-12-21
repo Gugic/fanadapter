@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 using Fanadapter.Core;
 using Xunit;
@@ -24,6 +25,7 @@ namespace Fanadapter.Core.Tests
 
         /// <summary>Non-zero fails every following operation with this DFU status code.</summary>
         public byte FailWithStatus;
+        public Func<byte, byte[]> StatusOverride;
 
         private uint _addressPointer;
         private int _busyPolls; // GETSTATUS answers dfuDNBUSY this many times before settling
@@ -84,6 +86,8 @@ namespace Fanadapter.Core.Tests
         public byte[] ControlIn(byte request, ushort value, int length)
         {
             Assert.Equal(3, request); // DFU_GETSTATUS is the only IN the flasher uses
+            var response = StatusOverride?.Invoke(State);
+            if (response != null) return response;
             if (State == 4)
             {
                 if (_busyPolls-- <= 0) State = 5; // dfuDNLOAD_IDLE
@@ -109,6 +113,63 @@ namespace Fanadapter.Core.Tests
 
         private static DfuseFlasher Create(FakeDfuConnection fake) =>
             new DfuseFlasher(fake, _ => { }); // no real sleeping in tests
+
+        [Theory]
+        [InlineData(31)]
+        [InlineData(1167)]
+        public void DisconnectOnFinalStatusAllowsSerialVerification(int error)
+        {
+            var fake = new FakeDfuConnection
+            {
+                StatusOverride = state => state == 7 ? throw new Win32Exception(error) : null,
+            };
+            var progress = new List<FlashProgress>();
+            Create(fake).Flash(MakeImage(1500), progress.Add);
+            Assert.Equal(2, fake.Writes.Count);
+            Assert.Single(fake.ErasedSectors);
+            Assert.Single(fake.Log, x => x == "leave");
+            Assert.Equal(FlashPhase.Leave, progress.Last().Phase);
+            Assert.Equal(1, progress.Last().Done);
+        }
+
+        [Theory]
+        [InlineData("erase")]
+        [InlineData("write")]
+        [InlineData("setaddr")]
+        public void SameWinUsbErrorBeforeLeaveFailsTheUpdate(string stage)
+        {
+            var fake = new FakeDfuConnection();
+            fake.StatusOverride = _ => fake.Log.LastOrDefault()?.StartsWith(stage) == true
+                ? throw new Win32Exception(31) : null;
+            var error = Assert.Throws<Win32Exception>(() => Create(fake).Flash(MakeImage(100), null));
+            Assert.Equal(31, error.NativeErrorCode);
+            Assert.DoesNotContain("leave", fake.Log);
+        }
+
+        [Fact]
+        public void UnrelatedWinUsbErrorOnFinalStatusStillFails()
+        {
+            var fake = new FakeDfuConnection
+            {
+                StatusOverride = state => state == 7 ? throw new Win32Exception(5) : null,
+            };
+            Assert.Throws<Win32Exception>(() => Create(fake).Flash(MakeImage(100), null));
+        }
+
+        [Theory]
+        [InlineData(7, 1, 6)]
+        [InlineData(10, 0, 6)]
+        [InlineData(7, 0, 2)]
+        public void FinalStatusMustBeValid(int state, int status, int length)
+        {
+            var fake = new FakeDfuConnection
+            {
+                StatusOverride = s => s == 7
+                    ? new byte[] { (byte)status, 0, 0, 0, (byte)state, 0 }.Take(length).ToArray()
+                    : null,
+            };
+            Assert.Throws<InvalidOperationException>(() => Create(fake).Flash(MakeImage(100), null));
+        }
 
         [Fact]
         public void FlashesSmallImageWithExpectedSequence()

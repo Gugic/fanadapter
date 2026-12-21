@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -122,8 +123,8 @@ namespace Fanadapter.Core
             };
             if (!WinUsb_ControlTransfer(_winusb, setup, buf, (uint)length, out uint transferred, IntPtr.Zero))
             {
-                throw new InvalidOperationException(
-                    "DFU control IN failed (error " + Marshal.GetLastWin32Error() + ")");
+                int error = Marshal.GetLastWin32Error();
+                throw new Win32Exception(error, "DFU control IN failed (error " + error + ")");
             }
             if (transferred == length) return buf;
             var trimmed = new byte[transferred];

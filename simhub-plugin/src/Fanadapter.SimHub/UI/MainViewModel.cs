@@ -71,6 +71,12 @@ namespace Fanadapter.SimHub.UI
             // telemetry re-enabled exactly like a manual connect.
             Firmware = new FirmwareUpdateViewModel(
                 _session, plugin.Settings.FirmwareUrl, AppendLog, RunOnUi, ReconnectFirmwareAsync);
+            Firmware.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName != nameof(Firmware.IsRunning)) return;
+                OnPropertyChanged(nameof(IsBusy));
+                RaiseCommandStates();
+            };
             PluginUpdates = new PluginUpdateViewModel(plugin.Updates, plugin.Settings, plugin.SaveSettings, AppendLog, RunOnUi);
             _ = Firmware.RefreshManifestAsync();
 
@@ -121,7 +127,7 @@ namespace Fanadapter.SimHub.UI
         private bool _isBusy;
         public bool IsBusy
         {
-            get => _isBusy;
+            get => _isBusy || Firmware?.IsRunning == true;
             private set { _isBusy = value; OnPropertyChanged(); RaiseCommandStates(); }
         }
 
