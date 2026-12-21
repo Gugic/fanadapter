@@ -165,9 +165,10 @@ tests with Python and a native C11 compiler (`cc`, or set `HOST_CC`):
 python3 -m unittest discover -s firmware-stm32/tests -v
 ```
 
-These tests use temporary copies of the fetched driver and simulated registers; they do not
-connect to hardware. They cover patch integrity and zero-length USB packets, including commands
-split at 64-byte boundaries. Hardware flashing and mapping checks remain separate validation.
+These tests use temporary copies of the fetched driver and simulated registers. They cover
+patch integrity, hub polling intervals, zero-length USB packets, commands split at 64-byte
+boundaries, the DFU reset request with a running or stopped counter, and the reset report.
+Hardware checks are still needed for USB enumeration, flashing and mappings.
 
 ### Entering DFU
 
@@ -194,13 +195,31 @@ artifact on the *Verify STM32 firmware* workflow for manual flashing. Windows ca
 the WinUSB driver bound to `STM32 BOOTLOADER` — installing STM32CubeProgrammer (or a one-time
 Zadig run) can set that up. Check that the bound driver is **WinUSB**: dfu-util also supports other driver backends, so dfu-util working alone does not prove WebUSB/SimHub compatibility.
 
-(Mechanism, because the obvious version does not work: the ROM serves **no** interfaces when an
-app branches to it directly — the command instead parks a magic token in DTCM, does a real
-`NVIC_SystemReset`, and the app branches to the ROM as the *first* statement of `main()`, giving
-the ROM the reset-default chip it expects. Details in PORT-STATUS.)
+For software DFU, the adapter detaches from USB before switching off both USB controller
+clocks, storing a one-shot token in DTCM and requesting a system reset. The first
+statement of `main()` checks the token and hands control to the ROM before HAL starts.
+See [the development notes](PORT-STATUS.md#intermittent-dfu-entry-on-windows) for the
+intermittent entry issue and validation status.
 
 After flashing, the `:leave` in the upload command boots straight back into the app — no reset
 button needed.
+
+### If the adapter disappears before flashing
+
+Check the USB devices on the PC. The serial port disappears during a normal update.
+
+- **`0483:df11` is present.** Windows may call it **DFU in FS Mode**. Pick that device
+  when webconfig asks for the bootloader. If it cannot be opened, check the WinUSB binding.
+- **`1209:fa00` is present.** The application is running. Reconnect and check its version.
+- **Neither is present.** If the updater is still waiting for the bootloader and has never
+  started erasing or writing, cancel it. With the rig idle, hold **BOOT0**, tap **RST**,
+  then release **BOOT0**. If necessary, power down the wheelbase and downstream hub,
+  disconnect USB-C until the board powers off, then reconnect with BOOT0 held.
+  Once `0483:df11` appears, open **Flash → Install** without connecting to the serial port.
+  Never interrupt an erase or write.
+
+The installed firmware handles the transition into DFU. An update from an older version can
+still encounter [#63](https://github.com/Gugic/fanadapter/issues/63) before the new code runs.
 
 ### Saved config survives a reflash
 
@@ -230,10 +249,21 @@ reprints when a terminal asserts DTR, so a late connection isn't left staring at
 The banner and each `{"cmd":"version"}` request include a plain-text `[last reset report]` log line. Webconfig and SimHub request `version` on connect, so they receive it even with DTR disabled. For example, a software reset can report:
 
 ```text
-[last reset report] report_uptime_ms=2100 RCC_RSR=0x01420000 flags: SFT(software) PIN(shared) CPU
+[last reset report] report_uptime_ms=2100 RCC_RSR=0x01420000 flags: SFT(software) PIN(shared) CPU usb_frame=1234
 ```
 
 `RCC_RSR` is the raw STM32H743 register captured at application startup, before HAL/clock initialization, then cleared with HAL's RMVF operation. The saved copy remains in RAM for the current boot. `report_uptime_ms` is uptime when the line is printed, **not** the time of the reset; it wraps after about 49.7 days. Clients can also timestamp receipt on the host.
+
+Starting in 0.6.5, `usb_frame` gives the last frame number from the PC on the USB-C bus.
+It wraps every 2048 full-speed frames and reads -1 when unmounted or suspended.
+For a timing check, compare two reports about 500 ms apart on the same active connection.
+Calculate `(second_frame - first_frame + 2048) % 2048` and compare it with the change in
+`report_uptime_ms` and the PC's elapsed milliseconds. Discard intervals spanning USB resets,
+suspend or a lost connection.
+
+If the adapter clock falls behind USB only with a downstream hub attached, check that the
+installed firmware includes the 0.6.5 TinyUSB host fix. Even a hub with no controllers
+attached uses a periodic status endpoint.
 
 Interpretation follows ST's [RM0433](https://www.st.com/resource/en/reference_manual/rm0433-stm32h742-stm32h743753-and-stm32h750-value-line-advanced-armbased-32bit-mcus-stmicroelectronics.pdf), "Reset source identification" (Table 56) and "RCC reset status register":
 

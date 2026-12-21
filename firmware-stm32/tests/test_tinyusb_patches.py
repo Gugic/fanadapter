@@ -70,6 +70,45 @@ class TinyUsbPatchTests(unittest.TestCase):
             patches.apply_patches(root)
             self.assertEqual(sources["hcd_dwc2.c"], (root / DRIVERS / "hcd_dwc2.c").read_text())
 
+    def test_host_cache_upgrade_requires_both_pristine_sof_blocks(self):
+        filename = "hcd_dwc2.c"
+        original = self.original[filename]
+        legacy = patches.patched_source(original, patches.LEGACY_HCD_REPLACEMENTS, filename)
+        current = patches.patched_source(original, patches.REPLACEMENTS, filename)
+        for cache in (legacy, legacy.replace("token-post failure hardening",
+                                             "the single-device input-freeze fix", 1)):
+            self.assertEqual(patches.patched_source(cache, patches.REPLACEMENTS, filename), current)
+        for old, new, _ in patches.SOF_REPLACEMENTS:
+            for damaged in (legacy.replace(old, new), legacy.replace(old, "drift"),
+                            current.replace(new, old), current.replace(new, new + new)):
+                with self.assertRaises(patches.PatchError):
+                    patches.patched_source(damaged, patches.REPLACEMENTS, filename)
+
+    def test_host_sof_and_nak_retry(self):
+        filename = "hcd_dwc2.c"
+        compiler = shlex.split(os.environ.get("HOST_CC", "cc"))
+        flags = shlex.split(os.environ.get("HOST_CFLAGS", ""))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, replacements in (("legacy", patches.LEGACY_HCD_REPLACEMENTS),
+                                       ("current", patches.REPLACEMENTS)):
+                source = patches.patched_source(self.original[filename], replacements, filename)
+                functions = []
+                for signature in ("static void channel_xfer_in_retry(", "static bool handle_sof_irq("):
+                    start = source.index(signature)
+                    functions.append(source[start:source.index("\n}", start) + 2])
+                (root / "host_handlers.inc").write_text("\n".join(functions), encoding="utf-8")
+                binary = root / name
+                subprocess.run(compiler + ["-std=c11", "-Wall", "-Wextra", "-Werror"] + flags +
+                               ["-I", str(root), str(PROJECT / "tests/dwc2_host_test.c"),
+                                "-o", str(binary)], check=True)
+                result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=5)
+                if name == "legacy":
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("SOF still pending", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_pre_45_host_cache_normalizes_only_the_historical_comment(self):
         filename = "hcd_dwc2.c"
         current = patches.patched_source(self.original[filename], patches.REPLACEMENTS, filename)
