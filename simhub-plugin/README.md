@@ -173,10 +173,23 @@ is what makes them survive a power cycle.
 
 ### Firmware updates
 
-**Update firmware** in the ADAPTER section runs the whole cycle on its own:
-downloads the latest **firmware-v** GitHub release directly, verifies its size
-and SHA-256 (webconfig mirrors the identical release on Pages), reboots the adapter into its ROM bootloader,
-flashes it over WinUSB, waits for the serial port to come back and reconnects.
+In **ADAPTER**, click **Check for updates** to refresh the latest **firmware-v**
+release without restarting SimHub. This works while disconnected and leaves the
+adapter and any selected local file alone. **Refresh** beside the port selector
+only updates the COM port list. The separate **PLUGIN UPDATES** section checks
+the SimHub plugin itself.
+
+**Update firmware** downloads the displayed GitHub release, verifies its size and
+SHA-256, reboots the adapter into its ROM bootloader, flashes over WinUSB and
+reconnects. **Browse .bin…** selects a local file. The flash button then shows the
+filename. Choose **Use release** to switch back to the published image.
+
+The adapter can disconnect during the bootloader's final status reply. The plugin
+checks the running firmware version after reconnecting. If automatic reconnection
+fails after writing, select the original port and click **Connect** to finish
+verification without flashing again. For a local file, check the reported version
+against the build you selected.
+
 With working firmware already connected, no board buttons, browser picker or toolchain are needed. Saved mappings live in bank 2 and survive flashing unless the new firmware changes the configuration schema. The updater also works while disconnected if the board is already in ROM DFU: for a fresh board or recovery, connect USB-C, hold BOOT0, tap RST, then release BOOT0 before starting the update. Automatic recovery reconnect selects the sole detected Fanadapter; if multiple adapters are attached, reconnect the intended one manually.
 
 Windows needs **WinUSB** bound to `STM32 BOOTLOADER`; use STM32CubeProgrammer's driver installer or Zadig and verify the binding. dfu-util can use other backends, so its success alone does not prove compatibility. `FirmwareUrl` is an optional mirror **base URL** containing `firmware/fanadapter-stm32.{json,bin}`; the default reads GitHub Releases directly. While connected, Update requires firmware supporting ROM DFU entry. While disconnected, a valid image source and a board already in DFU suffice. A picked local `.bin` is checked for plausible vectors and size but has no release checksum to compare against.

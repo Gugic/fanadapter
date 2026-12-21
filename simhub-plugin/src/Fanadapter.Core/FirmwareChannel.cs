@@ -118,10 +118,14 @@ namespace Fanadapter.Core
 
         private async Task<string> GetTextAsync(string url, CancellationToken ct)
         {
-            using (var response = await _http.GetAsync(url, ct).ConfigureAwait(false))
+            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
             {
-                response.EnsureSuccessStatusCode();
-                return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+                using (var response = await _http.SendAsync(request, ct).ConfigureAwait(false))
+                {
+                    response.EnsureSuccessStatusCode();
+                    return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                }
             }
         }
 
