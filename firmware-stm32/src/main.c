@@ -414,6 +414,14 @@ int console_event_printf(const char *fmt, ...) {
 // Nonblocking and whole-line: a slow/closed console must not delay boot or USB servicing.
 // Replayed by the banner and version command (including clients that leave DTR low).
 void console_print_reset_status(void) {
+  // Compare short intervals on the PC's full-speed bus against HAL_GetTick().
+  // Read the last SOF number directly, without enabling an interrupt per frame.
+  USB_OTG_DeviceTypeDef *fs =
+      (USB_OTG_DeviceTypeDef *)(USB2_OTG_FS_PERIPH_BASE + USB_OTG_DEVICE_BASE);
+  uint32_t uptime = HAL_GetTick();
+  int frame = tud_mounted() && !tud_suspended()
+                  ? (int)((fs->DSTS >> USB_OTG_DSTS_FNSOF_Pos) & 0x7ffu)
+                  : -1;
   uint32_t rsr = s_boot_reset_status;
   uint32_t system_causes = rsr & (RCC_RSR_LPWRRSTF | RCC_RSR_WWDG1RSTF |
                                 RCC_RSR_IWDG1RSTF | RCC_RSR_SFTRSTF |
@@ -422,8 +430,8 @@ void console_print_reset_status(void) {
                                                 RCC_RSR_D1RSTF | RCC_RSR_D2RSTF));
   // Even with every flag and a 10-digit tick, this fits console_event_printf's 256-byte buffer.
   console_event_printf(
-      "[last reset report] report_uptime_ms=%lu RCC_RSR=0x%08lX flags:%s%s%s%s%s%s%s%s%s%s%s\r\n",
-      (unsigned long)HAL_GetTick(), (unsigned long)rsr,
+      "[last reset report] report_uptime_ms=%lu RCC_RSR=0x%08lX flags:%s%s%s%s%s%s%s%s%s%s%s usb_frame=%d\r\n",
+      (unsigned long)uptime, (unsigned long)rsr,
       (rsr & RCC_RSR_PORRSTF) ? " POR(power-on/down)" : "",
       (rsr & RCC_RSR_BORRSTF) ? ((rsr & RCC_RSR_PORRSTF) ? " BOR(with-POR)" : " BOR(brownout)") : "",
       (rsr & RCC_RSR_SFTRSTF) ? " SFT(software)" : "",
@@ -434,7 +442,7 @@ void console_print_reset_status(void) {
       (rsr & RCC_RSR_CPURSTF) ? " CPU" : "",
       (rsr & RCC_RSR_D1RSTF) ? " D1" : "",
       (rsr & RCC_RSR_D2RSTF) ? " D2" : "",
-      known_flags ? "" : " none(unknown)");
+      known_flags ? "" : " none(unknown)", frame);
 }
 
 static void print_banner(void) {
@@ -580,19 +588,45 @@ static void check_bootloader_request(void) {
   if (*BOOT_TOKEN_ADDR != BOOT_TOKEN_MAGIC) return;
   *BOOT_TOKEN_ADDR = 0u; // one-shot: the next reset boots the app normally
   __DSB();
+  const volatile uint32_t *vectors = (const volatile uint32_t *)SYSTEM_BOOTLOADER_ADDR;
+  uint32_t stack = vectors[0], entry = vectors[1];
   SCB->VTOR = SYSTEM_BOOTLOADER_ADDR;
-  __set_MSP(*(volatile uint32_t *)SYSTEM_BOOTLOADER_ADDR);
-  ((void (*)(void))(*(volatile uint32_t *)(SYSTEM_BOOTLOADER_ADDR + 4u)))();
-  while (1) {
-  } // never returns
+  __DSB();
+  __ISB();
+  // No compiler-generated stack access or C return after changing MSP.
+  __asm volatile("msr msp, %0\n\tbx %1" :: "r"(stack), "r"(entry) : "memory");
+  __builtin_unreachable();
 }
 
 // Non-static: also reachable as the JSON command {"cmd":"dfu"} (protocol.c), which is how
 // webconfig's firmware flasher enters the bootloader without the user finding a console.
 void request_bootloader_reboot(void) {
-  // Detach cleanly so the host drops the CDC port before the reset, not on a timeout after it.
+  // Terminal path only. The caller has already allowed the reply to drain.
+  // A device disappearing in the middle of a transfer must not leave us
+  // servicing USB interrupts or waiting for HAL_IncTick() after detach.
+  __disable_irq();
   tud_disconnect();
-  HAL_Delay(100);
+  __DSB();
+
+  // Keep the existing ~100 ms disconnect interval. SYSCLK is HSI / 1.
+  // Poll a single core-clock countdown, with a finite fallback even if the
+  // counter stops. SYSRESETREQ resets SysTick and PRIMASK before ROM entry.
+  enum { detach_cycles = HSI_VALUE / 10u };
+  _Static_assert(detach_cycles - 1u <= SysTick_LOAD_RELOAD_Msk, "DFU delay exceeds SysTick");
+  SysTick->CTRL = 0;
+  SysTick->LOAD = detach_cycles - 1u;
+  SysTick->VAL = 0;
+  SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
+  for (uint32_t left = detach_cycles; left != 0; --left) {
+    if (SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk) break;
+  }
+
+  // H743 warm-reset workaround (rusEFI #2999). Leave both cores clocked
+  // through the physical detach, then gate them together before SYSRESETREQ.
+  // No USB register access is valid between this point and reset.
+  RCC->AHB1ENR &= ~(RCC_AHB1ENR_USB1OTGHSEN | RCC_AHB1ENR_USB2OTGFSEN);
+  (void)RCC->AHB1ENR;
+  __DSB();
   *BOOT_TOKEN_ADDR = BOOT_TOKEN_MAGIC;
   __DSB();
   NVIC_SystemReset();

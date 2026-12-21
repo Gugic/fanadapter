@@ -481,6 +481,10 @@ now makes it visible rather than mysterious.
 
 ## Remaining validation and known limitations
 
+- **ROM DFU entry ([#63](https://github.com/Gugic/fanadapter/issues/63)).** Reproduced
+  on bench build B. Build C passed 40/40 no-flash cycles on Windows,
+  20 with the wheelbase off and 20 with it on. A retest on the original macOS setup
+  remains open. See the [Windows observations](#intermittent-dfu-entry-on-windows).
 - **USB CDC receive backport:** functional validation passed on local 0.6.4 with ClubSport V3
   pedals: boundary/fragmentation probes, removal/re-addition with Save/Reboot readback, Live
   outputs, the Fanatec Windows app and GT7 with no PC connection. Coverage limits: the explicit
@@ -495,6 +499,115 @@ now makes it visible rather than mysterious.
   stops SOF polling — inside the pedal's sluggish zone. Removing IRQ masking is an unimplemented candidate, not a proven fix: host completions are one-shot and `tuh_task()` must also keep running to re-arm them. Any change needs polling-gap measurements and config-integrity tests.
 
 Per-wheelbase DAC calibration is a supported user operation (`set_gear_dac`, then `save_config`), not unfinished firmware. The defaults engaged every gear on the tested DD+.
+
+### Local test builds for firmware 0.6.5
+
+The reported hang occurred during firmware updates. The hub timing problem surfaced
+separately while investigating those failures. The three local builds below were never
+published. **The public 0.6.5 build corresponds to C**, with its version strings and
+DFU suffix checksum updated. The original local A image also reports 0.6.5 but lacks
+the fixes in B and C. Use the release asset or compare hashes when identifying it.
+
+| Bench build | Local version label | Change added |
+|---|---|---|
+| A | 0.6.5 | Bounded detach delay, early ROM handoff barriers and USB frame diagnostics |
+| B | 0.6.6 | TinyUSB host SOF acknowledgement and periodic retry scheduling |
+| C | 0.6.7 | Gate both USB controller clocks after detach, just before software reset |
+
+### Hub polling and lost SysTick interrupts
+
+The wheelbase was off, the adapter reported HANDSHAKE_250K, and no HID inputs were
+mounted. With the same PC connection, repeated `version` requests sampled HAL time
+and the PC-side USB frame number. Each row sums 15 intervals shorter than the 2048-frame
+wrap. PC times use the midpoint of each request and reply.
+
+| Build | Downstream hub | PC ms | USB frames | HAL ms |
+|---|---|---:|---:|---:|
+| A | Connected | 6856.5 | 6864 | 3015 |
+| A | Disconnected | 6687.5 | 6689 | 6690 |
+| A | Reconnected | 6859.3 | 6861 | 3373 |
+| B | Connected | 6656.9 | 6659 | 6657 |
+
+On B, 800 further `usb_status` requests over 22619.5 PC ms measured 22617 HAL ms.
+The maximum absolute elapsed-time difference was 3 ms. Both queue failure counters
+remained zero. The hub's interrupt IN channel was observed allocated and enabled.
+Between scheduled polls an allocation mask of zero is normal.
+
+TinyUSB 0.18's DWC2 host arms start-of-frame (SOF) interrupts to schedule the next
+poll after a periodic IN endpoint returns NAK. Its handler decremented each countdown
+but never acknowledged SOF. The interrupt could re-enter for the same frame until all
+countdowns expired. The hub status endpoint alone can trigger this. Host IRQ priority
+6 outranks both the device IRQ (7) and SysTick (15). Multiple pending SysTick periods
+can collapse into one serviced interrupt.
+
+The build backports [SOF acknowledgement](https://github.com/hathach/tinyusb/commit/255ccf26ea29),
+[interval handling](https://github.com/hathach/tinyusb/commit/62d06e7b19d8) and
+[first-arm handling](https://github.com/hathach/tinyusb/commit/b3a9b6e37ffb).
+Only write the SOF bit to the write-one-to-clear register. Discard stale SOF when
+transitioning from masked to enabled, preserving pending frames for other endpoints.
+Kickoff already targets the following frame, so subtract one frame from longer waits.
+Retry a one-frame endpoint immediately, falling back to scheduled retry on a full queue.
+The offline test compiles the actual host handlers before and after this change.
+SysTick priority and the application clock source remain unchanged.
+
+### Intermittent DFU entry on Windows
+
+On 0.6.4 a failed update left the PC hub port reporting `NoDeviceConnected` for the
+entire 45-second capture. Windows recorded no new `0483:df11` arrival. A successful
+reinstall on the same setup registered that identity about 0.6 s after removal.
+
+**Build A** replaced `HAL_Delay(100)` after disconnect. The old delay depended on
+SysTick interrupt delivery while USB was disappearing. After the reply drain, mask
+interrupts, call `tud_disconnect()`, then poll SysTick for 6,400,000 cycles at 64 MHz.
+A finite loop also reaches SYSRESETREQ if the timer stalls. This relies on the pinned
+DWC2 disconnect being a synchronous register write. The first statement in `main()`
+still checks the one-shot token. Load both ROM vectors before changing MSP, synchronize
+VTOR and branch immediately after switching stacks.
+
+**Build B** fixed the clock discrepancy but still reproduced #63. The first no-flash
+entry with both telemetry streams enabled succeeded. The second direct request was
+acknowledged, then USB disappeared without a bootloader arrival for the entire 15 s
+test window. SimHub was closed and the wheelbase was off. Pressing RST recovered the
+application. The report showed `RCC_RSR=0x01460000` (SFT, PIN, CPU, no POR/BOR).
+Normal startup clears reset flags after the early DFU branch, so this supports a
+software reset having occurred. The flags cannot establish how far ROM execution got.
+
+**Build C** clears both USB clock enable bits in RCC AHB1ENR together after the
+disconnect interval. It reads the register back and executes a data barrier before
+setting the token and requesting reset. A [similar H743 report](https://community.st.com/stm32-mcus-embedded-software-32/stm32h743-dfu-entry-doesn-t-work-unless-boot0-held-high-at-power-on-23305)
+and [rusEFI #2999](https://github.com/rusefi/rusefi/pull/2999) describe this workaround.
+D+ must already be detached, IRQs masked and no further USB register accesses made
+before reset. The model tests check that only those two clock bits are cleared.
+
+**Hardware validation on 2026-12-20.** The operator installed C through webconfig.
+A Windows serial harness alternated direct requests and webconfig's startup sequence
+with both telemetry streams. Each cycle verified the bootloader identity, WinUSB
+driver and flash descriptor, then used `dfu-util` leave without an image. No erase,
+programming or Save was performed by the harness.
+
+| Wheelbase | Direct | With telemetry | Command to configured DFU | Leave to COM return |
+|---|---:|---:|---:|---:|
+| Off | 10/10 | 10/10 | 771–838 ms | 989–1021 ms |
+| On | 10/10 | 10/10 | 773–840 ms | 992–1065 ms |
+
+All 40 leave calls returned 74 during the final status transfer. Each return was
+verified independently by USB enumeration and a fresh `version` reply. Final
+`get_config` matched the initial readback in both runs. With the base on, the first
+pedal status query after each reconnect and two-second settling delay reported
+`STREAMING_115K`. The final clock check measured 7640.6 PC ms, 7644 HAL ticks and
+7643 USB frames.
+
+In a separate stationary SimHub Drive check, DirectInput readings from the PC-connected
+SP Pro Pedal and Fanatec wheelbase showed throttle, brake and clutch each reaching full
+output and returning to zero. The sample interval had a median of 16 ms. The actual UART
+frame rate, long driving soak and original macOS reproduction remain unverified.
+
+If the failure recurs, stop on the first missing enumeration. Capture the program counter
+and reset flags via SWD if possible. Otherwise try NRST alone and collect the first
+reset report before cycling power. Compare the wheelbase and hub connections separately.
+[ST AN2606](https://www.st.com/resource/en/application_note/an2606-introduction-to-system-memory-boot-mode-stmicroelectronics.pdf)
+lists a PB15-low limitation for H74/75 ROM revisions. Pin voltage and ROM revision were
+not measured here.
 
 ## Historical: FK743M3 bring-up
 

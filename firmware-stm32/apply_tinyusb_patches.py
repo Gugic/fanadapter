@@ -33,7 +33,7 @@ MARKER = "FANADAPTER PATCH"
 # continuations (split/NAK paths) where a bool return has nowhere to go — out of scope.
 GUARDED_CALL = ("      if (!channel_send_in_token(dwc2, channel)) return false; "
                 "// FANADAPTER PATCH: propagate token-post failure\n")
-REPLACEMENTS = [
+LEGACY_HCD_REPLACEMENTS = [
     (
         # Diagnostic counters + allocation visibility, inserted ahead of channel_disable. The
         # counters replace the silent TU_ASSERT returns below so usb_status can show WHICH
@@ -167,6 +167,46 @@ REPLACEMENTS = [
 ]
 
 
+# TinyUSB host fixes 255ccf26ea29, 62d06e7b19d8 and b3a9b6e37ffb, adapted to
+# 0.18's bitfields and our guarded token submission. A latched SOF otherwise
+# runs the entire periodic countdown in one interrupt storm after a hub NAK.
+SOF_REPLACEMENTS = [
+    (
+        """static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
+  (void) in_isr;
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+""",
+        """static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
+  (void) in_isr;
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  dwc2->gintsts = GINTSTS_SOF; // FANADAPTER PATCH: acknowledge only SOF (W1C)
+""",
+        1,
+    ),
+    (
+        """    edpt->uframe_countdown = edpt->uframe_interval;
+    dwc2->gintmsk |= GINTSTS_SOF;
+""",
+        """    // FANADAPTER PATCH: kickoff programs the *next* frame, so count one less.
+    const uint32_t step = hprt_speed_get(dwc2) == TUSB_SPEED_HIGH ? 1u : 8u;
+    if ((hcint & HCINT_HALTED) && edpt->uframe_interval == step) {
+      edpt->hcchar_bm.odd_frame = 1 - (dwc2->hfnum & 1);
+      channel->hcchar = edpt->hcchar & ~HCCHAR_CHENA;
+      if (channel_send_in_token(dwc2, channel)) return;
+      // Queue full: release this channel below and try again on the next SOF.
+    }
+    edpt->uframe_countdown = edpt->uframe_interval > step ? edpt->uframe_interval - step : step;
+    if (!(dwc2->gintmsk & GINTMSK_SOFM)) {
+      dwc2->gintsts = GINTSTS_SOF; // discard a stale frame only when first arming
+      dwc2->gintmsk |= GINTMSK_SOFM;
+    }
+""",
+        1,
+    ),
+]
+REPLACEMENTS = LEGACY_HCD_REPLACEMENTS + SOF_REPLACEMENTS
+
+
 # Exact driver-only backport of https://github.com/hathach/tinyusb/pull/3293.
 # Keep the packet copy guarded, but account for short packets even when byte_count is zero.
 DCD_REPLACEMENTS = [(
@@ -208,14 +248,16 @@ class PatchError(RuntimeError):
     pass
 
 
+def marker_count(replacements):
+    return sum(new.count(MARKER) * count for _, new, count in replacements)
+
+
 def patched_source(src, replacements, filename):
     # Windows checkouts can use CRLF. Generated sources are written back with LF.
     src = src.replace("\r\n", "\n")
-    expected_markers = sum(new.count(MARKER) * count for _, new, count in replacements)
+    expected_markers = marker_count(replacements)
     present = src.count(MARKER)
-    if present and present != expected_markers:
-        raise PatchError("%s: partial patch state: %d of %d markers present"
-                         % (filename, present, expected_markers))
+    pending = [] if present else replacements
     if present and filename == "hcd_dwc2.c":
         # PlatformIO may retain the host patch from before PR #45 reworded this line.
         # Normalize only that exact comment, then verify every complete block below.
@@ -224,13 +266,19 @@ def patched_source(src, replacements, filename):
             "\n  // FANADAPTER PATCH — token-post failure hardening (see PORT-STATUS.md).\n",
             1,
         )
-    if not present:
-        for old, new, count in replacements:
-            found = src.count(old)
-            if found != count:
-                raise PatchError("%s: pattern expected %dx but found %dx — upstream drift?\n%s"
-                                 % (filename, count, found, old))
-            src = src.replace(old, new)
+        # Upgrade only an intact pre-SOF cache. The old anchors must both match,
+        # and every old and new replacement is verified before either file is written.
+        if replacements == REPLACEMENTS and present == marker_count(LEGACY_HCD_REPLACEMENTS):
+            pending = SOF_REPLACEMENTS
+    if present and not pending and present != expected_markers:
+        raise PatchError("%s: partial patch state: %d of %d markers present"
+                         % (filename, present, expected_markers))
+    for old, new, count in pending:
+        found = src.count(old)
+        if found != count:
+            raise PatchError("%s: pattern expected %dx but found %dx — upstream drift?\n%s"
+                             % (filename, count, found, old))
+        src = src.replace(old, new)
     # Markers alone cannot establish that a patch is intact: verify its complete code too.
     for _, new, count in replacements:
         if src.count(new) != count:
