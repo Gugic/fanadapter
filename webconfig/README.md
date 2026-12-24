@@ -88,8 +88,10 @@ saved under `test-results/` on failure. Port 4173 must be free for browser tests
 Individual commands remain available: `npm run format:check`, `npm run lint`, `npm run typecheck`,
 `npm test`, `npm run audit`, and `npm run test:watch`.
 
-TypeScript 6 is intentional: the typed ESLint stack needs its compiler API. Review compiler and
-lint compatibility together before upgrading to TypeScript 7.
+Webconfig uses TypeScript 6 for typed ESLint rules. Dependabot skips routine major updates
+for the compiler while the stable `typescript-eslint` peer range excludes TypeScript 7.
+When the range includes 7, remove the compiler rule in `.github/dependabot.yml` and test
+the compiler and linter together with `npm ci` and `npm run check`.
 
 The audit fails on high and critical advisories with no exceptions. Tailwind 4 removed the old
 `braces` dependency and its scoped allowlist. `npm audit` shows the complete report, including

@@ -40,6 +40,8 @@ Base path defaults to `/fanadapter/` (override with `VITE_BASE=/path/`). WebSeri
 
 Use the Node 26 version pinned in `webconfig/.node-version`; CI and local Docker use the same version. `npm run check` runs formatting, lint, types, unit tests, build and the high/critical dependency audit. `make -C webconfig check` runs that gate with Docker; `make -C webconfig dev` serves the app to a host Chromium browser without forwarding USB into Docker. `npm run test:browser` builds and checks the production UI in Playwright Chromium with a simulated serial device (install Chromium first with `npx playwright install chromium`); CI runs it too. Physical WebSerial/WebUSB permission and flashing checks remain manual. The November 2026 upstream compatibility review and TypeScript 7 deferral are recorded in [PR #65](https://github.com/Gugic/fanadapter/pull/65).
 
+Dependabot skips routine TypeScript major updates because the stable typed ESLint stack excludes TypeScript 7. Remove the compiler-specific rule in `.github/dependabot.yml` when the peer range supports 7, then test both together without peer overrides.
+
 ### SimHub plugin
 
 ```sh
