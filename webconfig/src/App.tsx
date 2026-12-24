@@ -2304,8 +2304,6 @@ function ChannelEditor({
       {visible.map((slot) => (
         <BindingSlotRow
           key={slot}
-          channel={channel}
-          slot={slot}
           binding={bindings[slot] ?? NONE_BINDING}
           devices={devices}
           liveSlots={liveSlots}
@@ -2349,8 +2347,6 @@ function BindingSlotRow({
   onUnbind,
   onCalibrate,
 }: {
-  channel: ChannelKey
-  slot: number
   binding: InputBinding
   devices: DeviceSlot[]
   liveSlots: Map<number, LiveSlot>
